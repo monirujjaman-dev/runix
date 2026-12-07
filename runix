@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# runix — offline deploy & service manager for .NET and Node.js apps on systemd Linux.
+# runix — offline deploy & service manager for .NET, Node.js and static apps on systemd Linux.
 #
 #   runix deploy myapi ./publish.tar.gz --port 5000
 #   runix logs myapi -f
@@ -10,7 +10,7 @@
 #
 set -Eeuo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 PROG="${0##*/}"
 
 APPS_ROOT="${RUNIX_APPS_ROOT:-/opt/apps}"
@@ -19,13 +19,20 @@ UNIT_DIR="${RUNIX_UNIT_DIR:-/etc/systemd/system}"
 RUNTIME_ROOT="${RUNIX_RUNTIME_ROOT:-/opt/runtimes}"
 BIN_DIR="${RUNIX_BIN_DIR:-/usr/local/bin}"
 KEEP_RELEASES="${RUNIX_KEEP_RELEASES:-5}"
+LOG_DIR="${RUNIX_LOG_DIR:-/var/log/runix}"
+LOCK_DIR="${RUNIX_LOCK_DIR:-/run/lock}"
+NGINX_DIR="${RUNIX_NGINX_DIR:-/etc/nginx/conf.d}"
+NGINX_LOG_DIR="${RUNIX_NGINX_LOG_DIR:-/var/log/nginx}"
+JOURNALD_DIR="${RUNIX_JOURNALD_DIR:-/etc/systemd/journald.conf.d}"
+MIN_FREE_MB="${RUNIX_MIN_FREE_MB:-500}"
 
 APPS_CONF="$CONF_DIR/apps"
 DOTNET_HOME="$RUNTIME_ROOT/dotnet"
 NODE_HOME="$RUNTIME_ROOT/node"
 SYS_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-CONF_VARS=(APP_TYPE APP_ENTRY APP_EXEC APP_WORKDIR APP_USER APP_USER_CREATED APP_PORT APP_RUNTIME APP_DESC APP_RELEASES APP_HEALTH)
+CONF_VARS=(APP_TYPE APP_ENTRY APP_EXEC APP_WORKDIR APP_USER APP_USER_CREATED APP_PORT APP_RUNTIME APP_DESC APP_RELEASES APP_HEALTH
+           APP_BIND APP_MEMORY APP_CPU APP_HARDEN APP_WRITABLE APP_DOMAIN APP_PATH APP_SSL_CERT APP_SSL_KEY APP_MAX_BODY)
 
 # ───────────────────────────── output helpers ─────────────────────────────
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
@@ -36,7 +43,8 @@ fi
 info() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
 ok()   { printf '%s ok %s %s\n' "$G" "$N" "$*"; }
 warn() { printf '%swarn%s %s\n' "$Y" "$N" "$*" >&2; }
-die()  { printf '%serror%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+die()  { LAST_ERROR="$*"; printf '%serror%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+human() { numfmt --to=iec --suffix=B "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
 
 need_root() { [[ $EUID -eq 0 ]] || die "this needs root — run it with sudo"; }
 
@@ -47,9 +55,94 @@ confirm() {
   [[ $a == [yY]* ]]
 }
 
-CLEANUP_DIR=""
-on_exit() { if [[ -n $CLEANUP_DIR && -d $CLEANUP_DIR ]]; then rm -rf -- "$CLEANUP_DIR"; fi; }
+CLEANUP_DIR="" LAST_ERROR="" HIST_APP="" HIST_ACT="" HIST_INFO=""
+on_exit() {
+  local rc=$?
+  if [[ -n $CLEANUP_DIR && -d $CLEANUP_DIR ]]; then rm -rf -- "$CLEANUP_DIR"; fi
+  # an operation that started but didn't log success is recorded as failed
+  if [[ -n $HIST_APP && $rc -ne 0 ]]; then log_history "$HIST_APP" "$HIST_ACT" failed "$HIST_INFO error=\"$LAST_ERROR\""; fi
+}
 trap on_exit EXIT
+
+# ───────────────────────────── history & locking ─────────────────────────────
+# One line per operation in $LOG_DIR/history.log: time, who, app, action, result, details.
+log_history() {
+  local app=$1 act=$2 res=$3; shift 3
+  mkdir -p "$LOG_DIR" 2>/dev/null || return 0
+  printf '%s user=%s app=%s action=%s result=%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
+    "${SUDO_USER:-$(id -un 2>/dev/null || echo "?")}" "$app" "$act" "$res" "$*" >>"$LOG_DIR/history.log" 2>/dev/null || true
+}
+hist_begin() { HIST_APP=$1 HIST_ACT=$2 HIST_INFO=${3:-}; }
+hist_done()  { log_history "$HIST_APP" "$HIST_ACT" "${1:-ok}" "$HIST_INFO ${2:-}"; HIST_APP=""; }
+
+# Only one runix operation per app at a time (two deploys at once would corrupt releases).
+take_lock() {
+  local d=$LOCK_DIR
+  [[ -d $d && -w $d ]] || d=/tmp
+  if ! command -v flock >/dev/null; then warn "flock not found — running without a lock"; return 0; fi
+  exec {LOCK_FD}>"$d/runix-$1.lock"
+  flock -n "$LOCK_FD" || die "another runix operation on '$1' is running right now — try again when it finishes"
+}
+
+# ───────────────────────────── disk safety ─────────────────────────────
+# Bytes needed to unpack a folder / archive.
+pkg_size() {
+  local s=$1 n=""
+  if [[ -d $s ]]; then
+    n=$(du -sb "$s" 2>/dev/null | cut -f1)
+  else
+    case ${s,,} in
+      *.zip)
+        if command -v unzip >/dev/null; then n=$(unzip -l "$s" 2>/dev/null | tail -n1 | awk '{print $1}')
+        elif command -v python3 >/dev/null; then
+          n=$(python3 -c 'import sys,zipfile; print(sum(i.file_size for i in zipfile.ZipFile(sys.argv[1]).infolist()))' "$s" 2>/dev/null)
+        fi ;;
+      *.tar|*.tar.*|*.tgz|*.txz|*.tbz2) n=$(tar -tvf "$s" 2>/dev/null | awk '{s+=$3} END{print s+0}') ;;
+    esac
+  fi
+  if ! [[ $n =~ ^[0-9]+$ && $n -gt 0 ]]; then n=$(( $(stat -c %s "$s" 2>/dev/null || echo 0) * 5 )); fi
+  echo "$n"
+}
+
+# Refuse to start when the disk would drop below MIN_FREE_MB.
+check_disk() {
+  local path=$1 need=$2 what=$3 avail mount min msg
+  while [[ ! -d $path ]]; do path=$(dirname "$path"); done
+  avail=$(df -PB1 "$path" 2>/dev/null | awk 'NR==2{print $4}')
+  mount=$(df -P "$path" 2>/dev/null | awk 'NR==2{print $6}')
+  [[ $avail =~ ^[0-9]+$ ]] || return 0
+  min=$((MIN_FREE_MB * 1024 * 1024))
+  if (( avail - need < min )); then
+    msg="not enough disk space on $mount: $(human "$avail") free, $what needs $(human "$need") + ${MIN_FREE_MB}MB reserve"
+    if [[ ${OPT_FORCE:-0} == 1 ]]; then warn "$msg"; return 0; fi
+    die "$msg — free some with '$PROG cleanup' / '$PROG disk', or pass --force"
+  fi
+  return 0
+}
+
+# ───────────────────────────── port safety ─────────────────────────────
+# check_port <app> <port> <port it had before>
+check_port() {
+  local name=$1 port=$2 old=${3:-} n other line who msg
+  [[ -n $port ]] || return 0
+  (( port >= 1 && port <= 65535 )) || die "port $port is out of range"
+  for n in $(managed_apps); do
+    [[ $n == "$name" ]] && continue
+    other=$(sed -n "s/^APP_PORT=//p" "$(conf_of "$n")" | tr -d "'")
+    [[ $other == "$port" ]] && die "port $port is already used by app '$n' — pick another --port"
+  done
+  # If this app already runs on this port, the listener is the app itself.
+  if [[ $port == "$old" ]] && [[ $(systemctl is-active "$(unit_of "$name")" 2>/dev/null) == active ]]; then return 0; fi
+  command -v ss >/dev/null || { warn "'ss' not found — can't check whether port $port is free"; return 0; }
+  line=$(ss -ltnpH "sport = :$port" 2>/dev/null | head -n1) || true
+  if [[ -n $line ]]; then
+    who=$(grep -o 'users:(("[^"]*"' <<<"$line" | cut -d'"' -f2) || true
+    msg="port $port is already in use${who:+ by '$who'}"
+    if [[ ${OPT_FORCE:-0} == 1 ]]; then warn "$msg"; return 0; fi
+    die "$msg — stop that program, pick another --port, or pass --force"
+  fi
+  return 0
+}
 
 # ───────────────────────────── names & config ─────────────────────────────
 check_name() {
@@ -97,6 +190,8 @@ parse_args() {
   OPT_WAIT=5 OPT_KEEP=$KEEP_RELEASES OPT_LINES=100 OPT_SINCE='' OPT_UNTIL='' OPT_GREP=''
   OPT_NO_START=0 OPT_NO_ROLLBACK=0 OPT_FOLLOW=0 OPT_ERRORS=0 OPT_FILES=0 OPT_PURGE=0 OPT_FORCE=0
   OPT_DEFAULT=0 OPT_SHOW=0 OPT_RESTART=0 OPT_KIND=''
+  OPT_BIND='' OPT_MEMORY='' OPT_CPU='' OPT_WRITABLE='' OPT_HARDEN='' OPT_DOMAIN='' OPT_PATH=''
+  OPT_SSL_CERT='' OPT_SSL_KEY='' OPT_MAX_BODY='' OPT_OFF=0 OPT_JOURNAL_MAX=''
   ASSUME_YES=${ASSUME_YES:-0}
   need() { [[ $# -ge 2 ]] || die "option $1 needs a value"; }
   while (($#)); do
@@ -119,6 +214,21 @@ parse_args() {
       --since)       need "$@"; OPT_SINCE=$2; shift ;;
       --until)       need "$@"; OPT_UNTIL=$2; shift ;;
       --grep)        need "$@"; OPT_GREP=$2; shift ;;
+      --bind)        need "$@"; OPT_BIND=$2; shift ;;
+      --local)       OPT_BIND=127.0.0.1 ;;
+      --public)      OPT_BIND=0.0.0.0 ;;
+      --memory)      need "$@"; OPT_MEMORY=${2^^}; shift ;;
+      --cpu)         need "$@"; OPT_CPU=$2; shift ;;
+      --writable)    need "$@"; OPT_WRITABLE=${OPT_WRITABLE:+$OPT_WRITABLE,}$2; shift ;;
+      --no-harden)   OPT_HARDEN=no ;;
+      --harden)      OPT_HARDEN=yes ;;
+      --domain)      need "$@"; OPT_DOMAIN=$2; shift ;;
+      --path)        need "$@"; OPT_PATH=$2; shift ;;
+      --ssl-cert)    need "$@"; OPT_SSL_CERT=$2; shift ;;
+      --ssl-key)     need "$@"; OPT_SSL_KEY=$2; shift ;;
+      --max-body)    need "$@"; OPT_MAX_BODY=$2; shift ;;
+      --journal-max) need "$@"; OPT_JOURNAL_MAX=${2^^}; shift ;;
+      --off)         OPT_OFF=1 ;;
       --today)       OPT_SINCE=today ;;
       -f|--follow)   OPT_FOLLOW=1 ;;
       -e|--errors)   OPT_ERRORS=1 ;;
@@ -142,13 +252,54 @@ parse_args() {
   [[ $OPT_WAIT =~ ^[0-9]+$ ]]  || die "--wait must be a number of seconds"
   [[ $OPT_KEEP =~ ^[0-9]+$ && $OPT_KEEP -ge 1 ]] || die "--keep must be 1 or more"
   [[ $OPT_LINES =~ ^[0-9]+$ ]] || die "--lines must be a number"
-  [[ -z $OPT_TYPE || $OPT_TYPE =~ ^(dotnet|node|exec)$ ]] || die "--type must be dotnet, node or exec"
+  [[ -z $OPT_TYPE || $OPT_TYPE =~ ^(dotnet|node|exec|static)$ ]] || die "--type must be dotnet, node, exec or static"
+  [[ -z $OPT_MEMORY || $OPT_MEMORY =~ ^([0-9]+[KMGT]?|NONE)$ ]] || die "--memory must look like 512M or 2G (or none)"
+  [[ -z $OPT_CPU || $OPT_CPU =~ ^([0-9]+%?|none)$ ]] || die "--cpu must be a percentage of one core, e.g. 50% or 200% (or none)"
+  [[ -z $OPT_JOURNAL_MAX || $OPT_JOURNAL_MAX =~ ^[0-9]+[KMG]$ ]] || die "--journal-max must look like 500M or 2G"
+  [[ -z $OPT_BIND || $OPT_BIND =~ ^([0-9.]+|[0-9a-fA-F:]+|localhost)$ ]] || die "--bind must be an IP address, e.g. 127.0.0.1"
+  [[ -z $OPT_DOMAIN || $OPT_DOMAIN =~ ^[A-Za-z0-9*][A-Za-z0-9.*_-]*$ ]] || die "invalid --domain '$OPT_DOMAIN'"
+  [[ -z $OPT_MAX_BODY || $OPT_MAX_BODY =~ ^[0-9]+[kKmMgG]?$ ]] || die "--max-body must look like 50m"
+  [[ -z $OPT_WRITABLE || ! $OPT_WRITABLE =~ (^|,)(/|\.\.)|/\.\./ ]] || die "--writable paths are relative to the app folder (e.g. logs,wwwroot/uploads)"
+  if [[ -n $OPT_PATH ]]; then
+    [[ $OPT_PATH == /* ]] || OPT_PATH="/$OPT_PATH"
+    [[ $OPT_PATH == */ ]] || OPT_PATH="$OPT_PATH/"
+    [[ $OPT_PATH =~ ^/[A-Za-z0-9/._~-]*$ ]] || die "invalid --path '$OPT_PATH'"
+  fi
+  return 0
+}
+
+# Copy settings given on the command line into the app config (APP_*).
+apply_opts() {
+  if [[ -n $OPT_PORT ]];     then APP_PORT=$OPT_PORT; fi
+  if [[ -n $OPT_DESC ]];     then APP_DESC=$OPT_DESC; fi
+  if [[ -n $OPT_RUNTIME ]];  then APP_RUNTIME=$OPT_RUNTIME; fi
+  if [[ -n $OPT_HEALTH ]];   then APP_HEALTH=${OPT_HEALTH/#none/}; fi
+  if [[ -n $OPT_BIND ]];     then APP_BIND=$OPT_BIND; fi
+  if [[ -n $OPT_HARDEN ]];   then APP_HARDEN=$OPT_HARDEN; fi
+  if [[ -n $OPT_MAX_BODY ]]; then APP_MAX_BODY=$OPT_MAX_BODY; fi
+  if [[ -n $OPT_MEMORY ]];   then APP_MEMORY=${OPT_MEMORY/#NONE/}; fi
+  if [[ -n $OPT_CPU ]]; then
+    APP_CPU=${OPT_CPU/#none/}
+    [[ -z $APP_CPU || $APP_CPU == *% ]] || APP_CPU="$APP_CPU%"
+  fi
+  if [[ -n $OPT_WRITABLE ]]; then
+    if [[ $OPT_WRITABLE == none ]]; then APP_WRITABLE=""
+    else
+      local p out=() seen=","
+      for p in ${APP_WRITABLE//,/ } ${OPT_WRITABLE//,/ }; do
+        p=${p#./}; p=${p%/}
+        [[ -n $p && $seen != *",$p,"* ]] || continue
+        seen+="$p,"; out+=("$p")
+      done
+      APP_WRITABLE=$(IFS=,; echo "${out[*]}")
+    fi
+  fi
   return 0
 }
 
 # ───────────────────────────── packages ─────────────────────────────
 looks_like_app() {
-  [[ -f $1/package.json ]] || compgen -G "$1/*.runtimeconfig.json" >/dev/null || compgen -G "$1/*.dll" >/dev/null
+  [[ -f $1/package.json || -f $1/index.html ]] || compgen -G "$1/*.runtimeconfig.json" >/dev/null || compgen -G "$1/*.dll" >/dev/null
 }
 
 extract_to() {
@@ -183,6 +334,7 @@ extract_to() {
 detect_type() {
   if compgen -G "$1/*.runtimeconfig.json" >/dev/null; then echo dotnet
   elif [[ -f $1/package.json ]]; then echo node
+  elif [[ -f $1/index.html ]]; then echo static
   fi
 }
 
@@ -274,8 +426,17 @@ build_exec() {
   esac
 }
 
+# "512M" / "2G" / bytes -> MiB
+mem_mb() {
+  local v=${1^^} n=${1//[!0-9]/}
+  case $v in *K) echo $((n / 1024)) ;; *M) echo "$n" ;; *G) echo $((n * 1024)) ;; *T) echo $((n * 1024 * 1024)) ;; *) echo $((n / 1048576)) ;; esac
+}
+
+is_loopback() { [[ ${1:-} =~ ^(127\.|::1$|localhost$) ]]; }
+
 write_unit() {
-  local name=$1 unit envf extra="" nb path=$SYS_PATH
+  local name=$1 unit envf extra="" limits="" harden="" nb path=$SYS_PATH bind host p
+  [[ $APP_TYPE == static ]] && return 0      # static sites are served by nginx, no service
   unit="$UNIT_DIR/$(unit_of "$name")"
   envf=$(env_of "$name")
   build_exec
@@ -283,18 +444,55 @@ write_unit() {
   if [[ $APP_TYPE != dotnet ]] && nb=$(node_bin "$APP_RUNTIME" 2>/dev/null); then path="$(dirname "$nb"):$SYS_PATH"; fi
   if [[ -x $DOTNET_HOME/dotnet ]]; then path="$DOTNET_HOME:$path"; extra+="Environment=DOTNET_ROOT=$DOTNET_HOME"$'\n'; fi
 
+  bind=${APP_BIND:-0.0.0.0}
+  host=$bind; [[ $host == *:* ]] && host="[$host]"
   case $APP_TYPE in
     dotnet)
       extra+="Environment=ASPNETCORE_ENVIRONMENT=Production"$'\n'
       extra+="Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1"$'\n'
       extra+="Environment=DOTNET_NOLOGO=1"$'\n'
-      if [[ -n $APP_PORT ]]; then extra+="Environment=ASPNETCORE_URLS=http://0.0.0.0:$APP_PORT"$'\n'; fi ;;
-    node)
-      extra+="Environment=NODE_ENV=production"$'\n'
-      if [[ -n $APP_PORT ]]; then extra+="Environment=PORT=$APP_PORT"$'\n'; fi ;;
-    exec)
-      if [[ -n $APP_PORT ]]; then extra+="Environment=PORT=$APP_PORT"$'\n'; fi ;;
+      if [[ -n $APP_PORT ]]; then extra+="Environment=ASPNETCORE_URLS=http://$host:$APP_PORT"$'\n'; fi
+      # behind nginx: trust X-Forwarded-For/Proto so the app sees the real client IP and https
+      if [[ -n $APP_DOMAIN ]]; then extra+="Environment=ASPNETCORE_FORWARDEDHEADERS_ENABLED=true"$'\n'; fi ;;
+    node|exec)
+      [[ $APP_TYPE == node ]] && extra+="Environment=NODE_ENV=production"$'\n'
+      if [[ -n $APP_PORT ]]; then extra+="Environment=PORT=$APP_PORT"$'\n'"Environment=HOST=$bind"$'\n'; fi ;;
   esac
+
+  # resource limits
+  if [[ -n $APP_MEMORY ]]; then
+    limits+="MemoryMax=$APP_MEMORY"$'\n'
+    if [[ $APP_TYPE == node ]]; then  # keep V8's heap under the cgroup limit so Node fails cleanly instead of being OOM-killed
+      extra+="Environment=NODE_OPTIONS=--max-old-space-size=$(( $(mem_mb "$APP_MEMORY") * 3 / 4 ))"$'\n'
+    fi
+  fi
+  if [[ -n $APP_CPU ]]; then limits+="CPUQuota=$APP_CPU"$'\n'; fi
+
+  # security hardening (turn off per app with --no-harden)
+  if [[ ${APP_HARDEN:-yes} != no ]]; then
+    local ph=true
+    [[ $APP_WORKDIR == /home/* || $APP_WORKDIR == /root* ]] && ph=read-only
+    harden="NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=$ph
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+UMask=0027
+ReadWritePaths=$APPS_ROOT/$name/data
+"
+    # fixed-folder apps ('create'): allow writing to the listed sub-folders in place
+    if [[ $APP_RELEASES != yes && -n $APP_WRITABLE ]]; then
+      for p in ${APP_WRITABLE//,/ }; do harden+="ReadWritePaths=-$APP_WORKDIR/$p"$'\n'; done
+    fi
+  fi
 
   mkdir -p "$UNIT_DIR"
   cat >"$unit.tmp" <<EOF
@@ -319,7 +517,7 @@ Environment=PATH=$path
 Environment=HOME=$APPS_ROOT/$name/data
 Environment=APP_DATA_DIR=$APPS_ROOT/$name/data
 ${extra}EnvironmentFile=-$envf
-
+${limits}${harden}
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -346,15 +544,17 @@ ensure_user() {
 health_check() {
   local unit n0 n1 i state
   unit=$(unit_of "$1")
-  n0=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
-  for ((i = 0; i < OPT_WAIT; i++)); do
-    sleep 1
+  if [[ ${APP_TYPE:-} != static ]]; then
+    n0=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
+    for ((i = 0; i < OPT_WAIT; i++)); do
+      sleep 1
+      state=$(systemctl is-active "$unit" 2>/dev/null) || true
+      [[ $state == failed ]] && break
+    done
     state=$(systemctl is-active "$unit" 2>/dev/null) || true
-    [[ $state == failed ]] && break
-  done
-  state=$(systemctl is-active "$unit" 2>/dev/null) || true
-  n1=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
-  [[ $state == active && $n1 == "$n0" ]] || return 1
+    n1=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
+    [[ $state == active && $n1 == "$n0" ]] || return 1
+  fi
   if [[ -n ${APP_HEALTH:-} ]]; then
     if ! command -v curl >/dev/null; then warn "curl not installed — skipping health URL check"; return 0; fi
     for ((i = 0; i < 15; i++)); do
@@ -367,7 +567,28 @@ health_check() {
   return 0
 }
 
-restart_and_check() { systemctl restart "$(unit_of "$1")" || true; health_check "$1"; }
+restart_and_check() {
+  if [[ ${APP_TYPE:-} != static ]]; then systemctl restart "$(unit_of "$1")" || true; fi
+  health_check "$1"
+}
+
+# --writable: these paths inside a release are symlinked to data/<path>, so they are
+# writable under ProtectSystem=strict AND survive new releases (logs, uploads, sqlite files...).
+link_writable() {
+  local rel=$1 data=$2 p
+  [[ -n $APP_WRITABLE ]] || return 0
+  for p in ${APP_WRITABLE//,/ }; do
+    if [[ -e $rel/$p && ! -L $rel/$p ]]; then
+      if [[ ! -e $data/$p ]]; then mkdir -p "$(dirname "$data/$p")"; cp -a "$rel/$p" "$data/$p"; fi  # seed once from the package
+      rm -rf -- "${rel:?}/$p"
+    fi
+    [[ -e $data/$p ]] || mkdir -p "$data/$p"
+    mkdir -p "$(dirname "$rel/$p")"
+    ln -sfn "$data/$p" "$rel/$p"
+  done
+  if [[ $APP_USER != root && $APP_TYPE != static ]]; then chown -R "$APP_USER:" "$data"; fi
+  return 0
+}
 
 show_fail_logs() {
   echo "${D}──── last log lines ────${N}" >&2
@@ -396,6 +617,204 @@ prune_releases() {
     rm -rf -- "${rels[i]}"
   done
   return 0
+}
+
+# ───────────────────────────── nginx ─────────────────────────────
+# Each domain gets one file: $NGINX_DIR/runix-<domain>.conf, built from every app that
+# uses that domain (e.g. a static frontend on / and an API on /api/).
+nginx_file() { echo "$NGINX_DIR/runix-$1.conf"; }
+
+nginx_location() {   # uses the APP_* of the app currently loaded
+  local n=$1 p=$2 dir="$APPS_ROOT/$1/current" up
+  if [[ $APP_TYPE == static ]]; then
+    dir=$APP_WORKDIR
+    if [[ $p == / ]]; then
+      cat <<EOF
+    # $n (static)
+    location / {
+        root $dir;
+        index index.html;
+        try_files \$uri \$uri/ /index.html;
+        location = /index.html { add_header Cache-Control "no-cache"; }
+        location ~* \.(?:js|css|mjs|map|woff2?|ttf|eot|png|jpe?g|gif|svg|ico|webp|avif)\$ {
+            expires 30d;
+            add_header Cache-Control "public";
+            try_files \$uri =404;
+        }
+    }
+EOF
+    else
+      cat <<EOF
+    # $n (static)
+    location $p {
+        alias $dir/;
+        index index.html;
+        try_files \$uri \$uri/ ${p}index.html;
+    }
+EOF
+    fi
+  else
+    [[ -n $APP_PORT ]] || die "app '$n' has no port — set one: $PROG config $n --port N"
+    up=127.0.0.1
+    if [[ -n $APP_BIND && $APP_BIND != 0.0.0.0 && $APP_BIND != :: ]] && ! is_loopback "$APP_BIND"; then up=$APP_BIND; fi
+    [[ $up == *:* ]] && up="[$up]"
+    cat <<EOF
+    # $n ($APP_TYPE)
+    location $p {
+        proxy_pass http://$up:$APP_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$runix_connection_upgrade;
+        proxy_read_timeout 300s;
+        proxy_buffering off;
+    }
+EOF
+  fi
+}
+
+nginx_render() {     # prints the config for a domain (run in a subshell: it loads app configs)
+  local domain=$1 n seen=" " locs="" cert="" key="" body="50m" apps=""
+  for n in $(managed_apps); do
+    load_conf "$n"
+    [[ $APP_DOMAIN == "$domain" ]] || continue
+    local p=${APP_PATH:-/}
+    [[ $seen == *" $p "* ]] && die "two apps on $domain use the same path $p"
+    seen+="$p "; apps+=" $n"
+    if [[ -n $APP_SSL_CERT ]]; then cert=$APP_SSL_CERT key=$APP_SSL_KEY; fi
+    if [[ -n $APP_MAX_BODY ]]; then body=$APP_MAX_BODY; fi
+    locs+=$(nginx_location "$n" "$p")$'\n'
+  done
+  [[ -n $apps ]] || return 0
+  echo "# Managed by $PROG — regenerated automatically. Apps:$apps"
+  if [[ -n $cert ]]; then
+    cat <<EOF
+server {
+    listen 80;
+    server_name $domain;
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name $domain;
+    ssl_certificate     $cert;
+    ssl_certificate_key $key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+EOF
+  else
+    cat <<EOF
+server {
+    listen 80;
+    server_name $domain;
+EOF
+  fi
+  cat <<EOF
+    access_log $NGINX_LOG_DIR/runix-$domain.access.log;
+    error_log  $NGINX_LOG_DIR/runix-$domain.error.log;
+    client_max_body_size $body;
+    server_tokens off;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options SAMEORIGIN always;
+
+$locs}
+EOF
+}
+
+# Write the domain's config, test it with 'nginx -t', reload; restore the old file if the test fails.
+nginx_apply() {
+  local domain=$1 f content out
+  [[ -n $domain ]] || return 0
+  command -v nginx >/dev/null || die "nginx is not installed — install it (offline .deb/.rpm) first"
+  f=$(nginx_file "$domain")
+  content=$(nginx_render "$domain") || exit 1
+  mkdir -p "$NGINX_DIR"
+  if [[ ! -f $NGINX_DIR/runix-00-common.conf ]]; then
+    printf '# Managed by %s\nmap $http_upgrade $runix_connection_upgrade {\n    default upgrade;\n    ""      close;\n}\n' "$PROG" \
+      >"$NGINX_DIR/runix-00-common.conf"
+  fi
+  [[ -f $f ]] && cp -p "$f" "$f.bak"
+  if [[ -z $content ]]; then rm -f -- "$f"; else printf '%s\n' "$content" >"$f"; fi
+  if ! out=$(nginx -t 2>&1); then
+    if [[ -f $f.bak ]]; then mv -f "$f.bak" "$f"; else rm -f -- "$f"; fi
+    echo "$out" >&2
+    die "nginx rejected the new config for $domain — nothing changed"
+  fi
+  rm -f -- "$f.bak"
+  if [[ $(systemctl is-active nginx 2>/dev/null) == active ]]; then systemctl reload nginx
+  else systemctl enable --now nginx >/dev/null 2>&1 || warn "could not start nginx: systemctl status nginx"; fi
+  if [[ -z $content ]]; then ok "nginx: removed site $domain"; else ok "nginx: $domain updated and reloaded"; fi
+}
+
+cmd_nginx() {
+  local name=${POS[0]:-} old_domain n
+  if [[ -z $name ]]; then   # overview
+    printf "${BO}%-20s %-30s %-10s %s${N}\n" APP DOMAIN PATH TARGET
+    for n in $(managed_apps); do
+      load_conf "$n"; [[ -n $APP_DOMAIN ]] || continue
+      printf '%-20s %-30s %-10s %s\n' "$n" "$APP_DOMAIN" "${APP_PATH:-/}" \
+        "$([[ $APP_TYPE == static ]] && echo "$APP_WORKDIR" || echo "port ${APP_PORT:-?}")"
+    done
+    return 0
+  fi
+  check_name "$name"; need_root; take_lock "$name"
+  load_conf "$name"
+  old_domain=$APP_DOMAIN
+  if [[ $OPT_OFF == 1 ]]; then
+    [[ -n $old_domain ]] || die "'$name' is not behind nginx"
+    APP_DOMAIN='' APP_PATH='' APP_SSL_CERT='' APP_SSL_KEY=''
+    save_conf "$name"; write_unit "$name"
+    nginx_apply "$old_domain"
+    log_history "$name" nginx ok "off domain=$old_domain"
+    if [[ $APP_TYPE != static ]] && is_loopback "${APP_BIND:-}"; then
+      warn "$name still listens on ${APP_BIND} only — open it with: $PROG config $name --public --restart"
+    fi
+    return 0
+  fi
+  [[ -n $OPT_DOMAIN || -n $old_domain ]] || die "usage: $PROG nginx <app> --domain example.com|server-IP [--path /api/] [--ssl-cert F --ssl-key F] [--max-body 50m]"
+  [[ -z $OPT_SSL_CERT && -z $OPT_SSL_KEY || -n $OPT_SSL_CERT && -n $OPT_SSL_KEY ]] || die "--ssl-cert and --ssl-key go together"
+  if [[ -n $OPT_SSL_CERT ]]; then
+    [[ -r $OPT_SSL_CERT && -r $OPT_SSL_KEY ]] || die "can't read the certificate or key file"
+    APP_SSL_CERT=$(readlink -f "$OPT_SSL_CERT") APP_SSL_KEY=$(readlink -f "$OPT_SSL_KEY")
+  fi
+  [[ -n $OPT_DOMAIN ]] && APP_DOMAIN=$OPT_DOMAIN
+  [[ -n $OPT_PATH ]] && APP_PATH=$OPT_PATH
+  [[ -n $APP_PATH ]] || APP_PATH=/
+  [[ -n $OPT_MAX_BODY ]] && APP_MAX_BODY=$OPT_MAX_BODY
+
+  # another app already on this domain + path?
+  for n in $(managed_apps); do
+    [[ $n == "$name" ]] && continue
+    if grep -qx "APP_DOMAIN=$(printf '%q' "$APP_DOMAIN")" "$(conf_of "$n")" \
+       && grep -qx "APP_PATH=$(printf '%q' "$APP_PATH")" "$(conf_of "$n")"; then
+      die "app '$n' already uses $APP_DOMAIN$APP_PATH — pick another --path"
+    fi
+  done
+
+  local rebind=0 conf; conf=$(conf_of "$name")
+  if [[ $APP_TYPE != static ]] && ! is_loopback "${APP_BIND:-}"; then
+    [[ -n $APP_PORT ]] || die "'$name' has no port — set one first: $PROG config $name --port N"
+    APP_BIND=127.0.0.1; rebind=1     # only nginx should reach the app now
+  fi
+  cp -p "$conf" "$conf.bak"
+  save_conf "$name"
+  if ! ( nginx_apply "$APP_DOMAIN" ); then
+    mv -f "$conf.bak" "$conf"
+    die "nothing was changed for '$name'"
+  fi
+  rm -f -- "$conf.bak"
+  if [[ -n $old_domain && $old_domain != "$APP_DOMAIN" ]]; then nginx_apply "$old_domain"; fi
+  write_unit "$name"
+  if [[ $rebind == 1 ]]; then
+    info "$name now listens on 127.0.0.1:$APP_PORT only (reachable through nginx)"
+    if restart_and_check "$name"; then ok "$name restarted"; else show_fail_logs "$name"; die "$name failed after restart"; fi
+  fi
+  log_history "$name" nginx ok "domain=$APP_DOMAIN path=$APP_PATH${APP_SSL_CERT:+ ssl}"
+  echo "  URL: http${APP_SSL_CERT:+s}://$APP_DOMAIN${APP_PATH}"
 }
 
 # ───────────────────────────── env vars ─────────────────────────────
@@ -439,27 +858,33 @@ env_list() {
 
 # ───────────────────────────── commands ─────────────────────────────
 cmd_deploy() {
-  local name=${POS[0]:-} src=${POS[1]:-} base rel prev=""
+  local name=${POS[0]:-} src=${POS[1]:-} base rel prev="" old_port="" sum=""
   check_name "$name"
   [[ -n $src ]] || die "usage: $PROG deploy <name> <folder|.zip|.tar.gz> [options]"
   [[ -e $src ]] || die "not found: $src"
   need_root
+  take_lock "$name"
   src=$(readlink -f "$src")
   base="$APPS_ROOT/$name"
+  if [[ -f $src ]] && command -v sha256sum >/dev/null; then sum=$(sha256sum "$src" | cut -c1-16); fi
+  hist_begin "$name" deploy "pkg=$(basename "$src")${sum:+ sha256=$sum}"
 
   if is_managed "$name"; then
     load_conf "$name"
     [[ $APP_RELEASES == yes ]] || die "'$name' runs from a fixed folder ($APP_WORKDIR) made with 'create' — use another name, or remove it first"
+    old_port=$APP_PORT
     info "Updating $name"
   else
     reset_conf
     if unit_exists "$name"; then die "a service called '$name' already exists and isn't managed by $PROG"; fi
     info "New app $name"
   fi
+  if [[ $APP_TYPE != static ]]; then check_port "$name" "${OPT_PORT:-$APP_PORT}" "$old_port"; fi
 
+  mkdir -p "$base/releases" "$base/shared" "$base/data"
+  check_disk "$base" "$(pkg_size "$src")" "$(basename "$src")"
   rel="$base/releases/$(date +%Y%m%d-%H%M%S)"
   [[ -e $rel ]] && rel+="-$$"
-  mkdir -p "$base/releases" "$base/shared" "$base/data"
   CLEANUP_DIR=$rel
   info "Unpacking $(basename "$src")"
   extract_to "$src" "$rel"
@@ -467,29 +892,35 @@ cmd_deploy() {
   if [[ -n $OPT_EXEC ]]; then APP_TYPE=exec; APP_EXEC=$OPT_EXEC; fi
   if [[ -n $OPT_TYPE ]]; then APP_TYPE=$OPT_TYPE; fi
   if [[ -z $APP_TYPE ]]; then APP_TYPE=$(detect_type "$rel"); fi
-  [[ -n $APP_TYPE ]] || die "can't tell what this app is (no *.runtimeconfig.json or package.json) — pass --type dotnet|node, or --exec '<command>'"
+  [[ -n $APP_TYPE ]] || die "can't tell what this app is (no *.runtimeconfig.json, package.json or index.html) — pass --type dotnet|node|static, or --exec '<command>'"
   [[ $APP_TYPE == exec && -z $APP_EXEC ]] && die "--type exec needs --exec '<command>'"
 
   if [[ -n $OPT_ENTRY ]]; then
     APP_ENTRY=$OPT_ENTRY
-  elif [[ $APP_TYPE != exec ]] && [[ -z $APP_ENTRY || ! -e $rel/$APP_ENTRY ]]; then
+  elif [[ $APP_TYPE =~ ^(dotnet|node)$ ]] && [[ -z $APP_ENTRY || ! -e $rel/$APP_ENTRY ]]; then
     case $APP_TYPE in
       dotnet) APP_ENTRY=$(detect_dotnet_entry "$rel") ;;
       node)   APP_ENTRY=$(detect_node_entry "$rel") ;;
     esac
   fi
-  if [[ $APP_TYPE != exec ]]; then
+  if [[ $APP_TYPE =~ ^(dotnet|node)$ ]]; then
     [[ -n $APP_ENTRY ]] || die "couldn't find the start file — pass --entry (e.g. MyApi.dll, MyApi, server.js)"
     [[ -f $rel/$APP_ENTRY ]] || die "start file '$APP_ENTRY' is not in the package"
   fi
+  if [[ $APP_TYPE == static ]]; then
+    APP_ENTRY=index.html
+    [[ -f $rel/index.html ]] || warn "no index.html at the top of the package — is this the build output folder (dist/ or build/)?"
+  fi
 
-  [[ -n $OPT_PORT ]]    && APP_PORT=$OPT_PORT
-  [[ -n $OPT_DESC ]]    && APP_DESC=$OPT_DESC
-  [[ -n $OPT_RUNTIME ]] && APP_RUNTIME=$OPT_RUNTIME
-  [[ -n $OPT_HEALTH ]]  && APP_HEALTH=$OPT_HEALTH
-  APP_USER=${OPT_USER:-${APP_USER:-$name}}
+  apply_opts
   APP_WORKDIR="$base/current"
   APP_RELEASES=yes
+  if [[ $APP_TYPE == static ]]; then
+    [[ -z $APP_PORT ]] || warn "static sites have no port — ignoring it"
+    APP_PORT='' APP_USER=root
+  else
+    APP_USER=${OPT_USER:-${APP_USER:-$name}}
+  fi
 
   if [[ $APP_TYPE == dotnet && $APP_ENTRY == *.dll ]]; then check_dotnet_frameworks "$rel" "$APP_ENTRY"; fi
   if [[ $APP_TYPE == node && ! -d $rel/node_modules ]] && grep -q '"dependencies"' "$rel/package.json" 2>/dev/null; then
@@ -500,9 +931,14 @@ cmd_deploy() {
     cp -a "$base/shared/." "$rel/"
   fi
 
-  ensure_user "$APP_USER" "$base/data"
-  if [[ $APP_TYPE == dotnet && $APP_ENTRY != *.dll ]]; then chmod +x "$rel/$APP_ENTRY"; fi
-  if [[ $APP_USER != root ]]; then chown -R "$APP_USER:" "$rel" "$base/data"; fi
+  if [[ $APP_TYPE == static ]]; then
+    chmod -R a+rX "$rel"
+  else
+    ensure_user "$APP_USER" "$base/data"
+    if [[ $APP_TYPE == dotnet && $APP_ENTRY != *.dll ]]; then chmod +x "$rel/$APP_ENTRY"; fi
+    if [[ $APP_USER != root ]]; then chown -R "$APP_USER:" "$rel" "$base/data"; fi
+  fi
+  link_writable "$rel" "$base/data"
 
   save_conf "$name"
   if ((${#OPT_ENVS[@]})); then env_set "$name" "${OPT_ENVS[@]}"; fi
@@ -511,27 +947,36 @@ cmd_deploy() {
   [[ -L $base/current ]] && prev=$(readlink -f "$base/current")
   switch_current "$base" "$rel"
   CLEANUP_DIR=""
-  systemctl enable --quiet "$(unit_of "$name")"
+  HIST_INFO+=" release=$(basename "$rel")"
+  [[ $APP_TYPE == static ]] || systemctl enable --quiet "$(unit_of "$name")"
+  if [[ $APP_TYPE == static && -n $APP_DOMAIN && ! -f $(nginx_file "$APP_DOMAIN") ]]; then nginx_apply "$APP_DOMAIN"; fi
 
-  if [[ $OPT_NO_START == 1 ]]; then
+  if [[ $OPT_NO_START == 1 && $APP_TYPE != static ]]; then
     ok "deployed $(basename "$rel") (not started — run: $PROG start $name)"
   else
-    info "Starting $name"
+    [[ $APP_TYPE == static ]] || info "Starting $name"
     if restart_and_check "$name"; then
-      ok "$name is running — release $(basename "$rel")${APP_PORT:+ on port $APP_PORT}"
+      if [[ $APP_TYPE == static ]]; then
+        ok "$name is live — release $(basename "$rel")"
+        [[ -n $APP_DOMAIN ]] || echo "  serve it with: $PROG nginx $name --domain <domain or server IP>"
+      else
+        ok "$name is running — release $(basename "$rel")${APP_PORT:+ on ${APP_BIND:-0.0.0.0}:$APP_PORT}"
+      fi
     else
-      show_fail_logs "$name"
+      [[ $APP_TYPE == static ]] || show_fail_logs "$name"
       if [[ -n $prev && -d $prev && $OPT_NO_ROLLBACK == 0 ]]; then
         warn "new release failed — rolling back to $(basename "$prev")"
         switch_current "$base" "$prev"
         rel=$(mark_failed "$rel")
         if restart_and_check "$name"; then ok "rolled back; $name is running $(basename "$prev") again"
-        else warn "previous release is not starting either"; fi
+        else warn "previous release is not working either"; fi
+        hist_done rolled-back "to=$(basename "$prev")"
         die "deploy failed (bad release kept at $rel to inspect)"
       fi
       die "deploy failed — $name is not running. See: $PROG logs $name"
     fi
   fi
+  hist_done ok
   prune_releases "$base" "$OPT_KEEP"
 }
 
@@ -539,14 +984,15 @@ cmd_create() {
   local name=${POS[0]:-} dir="" first
   check_name "$name"
   need_root
+  take_lock "$name"
   is_managed "$name" && die "'$name' already exists — use '$PROG config $name' or '$PROG deploy $name'"
   if unit_exists "$name"; then die "a service called '$name' already exists"; fi
   [[ -n $OPT_DIR || -n $OPT_EXEC ]] || die "usage: $PROG create <name> --dir <app folder> [--entry file] | --exec '<command>' [--dir folder]"
+  hist_begin "$name" create
   reset_conf
   if [[ -n $OPT_DIR ]]; then
     dir=$(readlink -f "$OPT_DIR"); [[ -d $dir ]] || die "folder not found: $OPT_DIR"
   fi
-  mkdir -p "$APPS_ROOT/$name/data"
 
   if [[ -n $OPT_EXEC ]]; then
     APP_TYPE=exec; APP_EXEC=$OPT_EXEC
@@ -560,18 +1006,29 @@ cmd_create() {
   else
     APP_WORKDIR=$dir
     APP_TYPE=${OPT_TYPE:-$(detect_type "$dir")}
-    [[ -n $APP_TYPE ]] || die "can't tell the app type in $dir — pass --type dotnet|node or --exec"
+    [[ -n $APP_TYPE ]] || die "can't tell the app type in $dir — pass --type dotnet|node|static or --exec"
     APP_ENTRY=$OPT_ENTRY
-    if [[ -z $APP_ENTRY ]]; then
+    if [[ $APP_TYPE == static ]]; then APP_ENTRY=index.html
+    elif [[ -z $APP_ENTRY ]]; then
       case $APP_TYPE in dotnet) APP_ENTRY=$(detect_dotnet_entry "$dir") ;; node) APP_ENTRY=$(detect_node_entry "$dir") ;; esac
     fi
-    [[ -n $APP_ENTRY && -f $dir/$APP_ENTRY ]] || die "start file not found in $dir — pass --entry"
+    [[ $APP_TYPE == static || ( -n $APP_ENTRY && -f $dir/$APP_ENTRY ) ]] || die "start file not found in $dir — pass --entry"
     if [[ $APP_TYPE == dotnet && $APP_ENTRY == *.dll ]]; then check_dotnet_frameworks "$dir" "$APP_ENTRY"; fi
   fi
-  APP_PORT=$OPT_PORT APP_DESC=$OPT_DESC APP_RUNTIME=$OPT_RUNTIME APP_HEALTH=$OPT_HEALTH
-  APP_USER=${OPT_USER:-$name}
+  apply_opts
   APP_RELEASES=no
+  mkdir -p "$APPS_ROOT/$name/data"
 
+  if [[ $APP_TYPE == static ]]; then
+    APP_USER=root APP_PORT=''
+    save_conf "$name"
+    hist_done ok "dir=$APP_WORKDIR"
+    ok "static site '$name' registered ($APP_WORKDIR) — serve it with: $PROG nginx $name --domain <domain or IP>"
+    return 0
+  fi
+
+  check_port "$name" "$APP_PORT" ""
+  APP_USER=${OPT_USER:-$name}
   ensure_user "$APP_USER" "$APPS_ROOT/$name/data"
   if [[ $APP_USER != root ]]; then chown -R "$APP_USER:" "$APPS_ROOT/$name/data"; fi
   save_conf "$name"
@@ -579,26 +1036,39 @@ cmd_create() {
   write_unit "$name"
   systemctl enable --quiet "$(unit_of "$name")"
   ok "service $(unit_of "$name") created (runs from $APP_WORKDIR as $APP_USER)"
-  [[ $OPT_NO_START == 1 ]] && return 0
-  if restart_and_check "$name"; then ok "$name is running"; else show_fail_logs "$name"; die "$name failed to start"; fi
+  if [[ $OPT_NO_START == 1 ]]; then hist_done ok "not-started"; return 0; fi
+  if restart_and_check "$name"; then ok "$name is running"; hist_done ok; else show_fail_logs "$name"; die "$name failed to start"; fi
 }
 
 cmd_config() {
-  local name=${POS[0]:-} changed=0
-  [[ -n $name ]] || die "usage: $PROG config <name> [--port N] [--user U] [--entry F] [--runtime V] [--exec CMD] [--desc S] [--health-url URL]"
+  local name=${POS[0]:-} v changes="" old_port
+  local -A before=()
+  [[ -n $name ]] || die "usage: $PROG config <name> [--port N] [--bind IP|--local|--public] [--memory 512M] [--cpu 50%] [--writable logs] [--no-harden|--harden] [--user U] [--entry F] [--runtime V] [--exec CMD] [--health-url URL] [--restart]"
   load_conf "$name"
-  [[ -n $OPT_PORT ]]    && { APP_PORT=$OPT_PORT; changed=1; }
-  [[ -n $OPT_ENTRY ]]   && { APP_ENTRY=$OPT_ENTRY; changed=1; }
-  [[ -n $OPT_RUNTIME ]] && { APP_RUNTIME=$OPT_RUNTIME; changed=1; }
-  [[ -n $OPT_DESC ]]    && { APP_DESC=$OPT_DESC; changed=1; }
-  [[ -n $OPT_HEALTH ]]  && { APP_HEALTH=$OPT_HEALTH; changed=1; }
-  [[ -n $OPT_EXEC ]]    && { APP_TYPE=exec; APP_EXEC=$OPT_EXEC; changed=1; }
-  [[ -n $OPT_USER ]]    && { APP_USER=$OPT_USER; changed=1; }
-  if [[ $changed == 0 ]]; then
-    local v; for v in "${CONF_VARS[@]}"; do printf '  %-17s %s\n' "$v" "${!v:--}"; done
+  for v in "${CONF_VARS[@]}"; do before[$v]=${!v}; done
+  old_port=$APP_PORT
+
+  apply_opts
+  if [[ -n $OPT_ENTRY ]]; then APP_ENTRY=$OPT_ENTRY; fi
+  if [[ -n $OPT_EXEC ]];  then APP_TYPE=exec; APP_EXEC=$OPT_EXEC; fi
+  if [[ -n $OPT_USER ]];  then APP_USER=$OPT_USER; fi
+  for v in "${CONF_VARS[@]}"; do [[ ${before[$v]} == "${!v}" ]] || changes+=" ${v#APP_}=${!v:-none}"; done
+  changes=${changes,,}
+
+  if [[ -z $changes ]]; then
+    for v in "${CONF_VARS[@]}"; do printf '  %-17s %s\n' "$v" "${!v:--}"; done
     return 0
   fi
   need_root
+  take_lock "$name"
+  hist_begin "$name" config "${changes# }"
+  if [[ $APP_TYPE == static ]] && [[ -n $APP_PORT || -n $APP_MEMORY || -n $APP_CPU || -n $OPT_USER || -n $OPT_BIND ]]; then
+    die "static sites have no process — port, user, bind and limits don't apply"
+  fi
+  if [[ $APP_PORT != "$old_port" ]]; then check_port "$name" "$APP_PORT" "$old_port"; fi
+  if [[ -n $APP_DOMAIN && $APP_TYPE != static ]] && ! is_loopback "${APP_BIND:-0.0.0.0}"; then
+    warn "$name is behind nginx but now listens on ${APP_BIND:-0.0.0.0} — it is reachable without nginx too"
+  fi
   if [[ -n $OPT_USER ]]; then
     ensure_user "$APP_USER" "$APPS_ROOT/$name/data"
     if [[ $APP_USER != root ]]; then
@@ -606,9 +1076,17 @@ cmd_config() {
       if [[ $APP_RELEASES == yes ]]; then chown -R "$APP_USER:" "$(readlink -f "$APPS_ROOT/$name/current")"; fi
     fi
   fi
+  if [[ $APP_RELEASES == yes && ${before[APP_WRITABLE]} != "$APP_WRITABLE" && -L $APPS_ROOT/$name/current ]]; then
+    link_writable "$(readlink -f "$APPS_ROOT/$name/current")" "$APPS_ROOT/$name/data"
+  fi
   save_conf "$name"
   write_unit "$name"
-  ok "config saved"
+  if [[ -n $APP_DOMAIN ]] && [[ ${before[APP_PORT]} != "$APP_PORT" || ${before[APP_BIND]} != "$APP_BIND" || ${before[APP_MAX_BODY]} != "$APP_MAX_BODY" ]]; then
+    nginx_apply "$APP_DOMAIN"
+  fi
+  ok "config saved:$changes"
+  hist_done ok
+  [[ $APP_TYPE == static ]] && return 0
   if [[ $OPT_RESTART == 1 ]] || { [[ -t 0 ]] && confirm "Restart $name now?"; }; then
     if restart_and_check "$name"; then ok "$name restarted"; else show_fail_logs "$name"; die "$name failed after restart"; fi
   else
@@ -620,6 +1098,8 @@ cmd_env() {
   local name=${POS[0]:-} sub=${POS[1]:-list}
   [[ -n $name ]] || die "usage: $PROG env <name> [list|set KEY=VALUE...|unset KEY...|edit] [--restart]"
   is_managed "$name" || die "'$name' is not managed by $PROG"
+  load_conf "$name"
+  [[ $APP_TYPE != static ]] || die "static sites have no environment variables (they're baked in at build time)"
   case $sub in
     list|ls) echo "Environment for $name ($(env_of "$name")):"; env_list "$name"; return 0 ;;
     set)     need_root; [[ ${#POS[@]} -gt 2 ]] || die "usage: $PROG env $name set KEY=VALUE ..."; env_set "$name" "${POS[@]:2}" ;;
@@ -651,12 +1131,18 @@ cmd_svc() {
   resolve_targets "$act"
   need_root
   for n in "${TARGETS[@]}"; do
-    if ! systemctl "$act" "$(unit_of "$n")"; then warn "$act $n failed"; rc=1; continue; fi
+    APP_HEALTH='' APP_TYPE=''
+    if is_managed "$n"; then load_conf "$n"; fi
+    if [[ $APP_TYPE == static ]]; then
+      [[ ${POS[0]} == all ]] || warn "$n is a static site (served by nginx) — nothing to $act"
+      continue
+    fi
+    if ! systemctl "$act" "$(unit_of "$n")"; then warn "$act $n failed"; log_history "$n" "$act" failed; rc=1; continue; fi
     case $act in
       start|restart)
-        APP_HEALTH=''; if is_managed "$n"; then load_conf "$n"; fi
-        if health_check "$n"; then ok "$n ${act}ed — running"; else show_fail_logs "$n" 20; warn "$n is not staying up"; rc=1; fi ;;
-      stop)    ok "$n stopped" ;;
+        if health_check "$n"; then ok "$n ${act}ed — running"; log_history "$n" "$act" ok
+        else show_fail_logs "$n" 20; warn "$n is not staying up"; log_history "$n" "$act" failed "not-staying-up"; rc=1; fi ;;
+      stop)    ok "$n stopped"; log_history "$n" stop ok ;;
       enable)  ok "$n will start on boot" ;;
       disable) ok "$n won't start on boot" ;;
     esac
@@ -667,13 +1153,14 @@ cmd_svc() {
 cmd_rollback() {
   local name=${POS[0]:-} to=${POS[1]:-} base cur target="" rels=() i
   check_name "$name"; need_root
+  take_lock "$name"
   load_conf "$name"
   [[ $APP_RELEASES == yes ]] || die "'$name' isn't release-based (made with 'create')"
   base="$APPS_ROOT/$name"
   cur=$(readlink -f "$base/current")
   mapfile -t rels < <(list_releases "$base")
   if [[ -n $to ]]; then
-    [[ -d $base/releases/$to ]] || die "no release '$to' — see: $PROG releases $name"
+    [[ -d $base/releases/$to && $to != *.failed ]] || die "no release '$to' — see: $PROG releases $name"
     target="$base/releases/$to"
   else
     for ((i = ${#rels[@]} - 1; i > 0; i--)); do
@@ -682,9 +1169,10 @@ cmd_rollback() {
     [[ -n $target ]] || die "no older release to roll back to"
   fi
   [[ $target != "$cur" ]] || die "$(basename "$target") is already live"
+  hist_begin "$name" rollback "from=$(basename "$cur") to=$(basename "$target")"
   info "Rolling back $name: $(basename "$cur") → $(basename "$target")"
   switch_current "$base" "$target"
-  if restart_and_check "$name"; then ok "$name is running $(basename "$target")"
+  if restart_and_check "$name"; then ok "$name is running $(basename "$target")"; hist_done ok
   else show_fail_logs "$name"; die "$name is not running after rollback"; fi
 }
 
@@ -704,37 +1192,63 @@ cmd_releases() {
   return 0
 }
 
+app_url() {
+  [[ -n $APP_DOMAIN ]] || { echo "-"; return 0; }
+  echo "http${APP_SSL_CERT:+s}://$APP_DOMAIN${APP_PATH:-/}"
+}
+
 cmd_list() {
-  local apps=() n state boot rel col s
+  local apps=() n state boot rel col s listen
   mapfile -t apps < <(managed_apps)
   if [[ ${#apps[@]} -eq 0 ]]; then echo "No apps yet. Deploy one: $PROG deploy <name> <package>"; return 0; fi
-  printf "${BO}%-20s %-7s %-11s %-9s %-6s %s${N}\n" NAME TYPE STATE BOOT PORT "RELEASE / FOLDER"
+  printf "${BO}%-16s %-7s %-10s %-9s %-21s %-28s %s${N}\n" NAME TYPE STATE BOOT LISTEN URL "RELEASE / FOLDER"
   for n in "${apps[@]}"; do
     load_conf "$n"
-    state=$(systemctl is-active "$(unit_of "$n")" 2>/dev/null) || true
-    boot=$(systemctl is-enabled "$(unit_of "$n")" 2>/dev/null) || true
+    if [[ $APP_TYPE == static ]]; then
+      state=$([[ -n $APP_DOMAIN ]] && echo served || echo no-nginx); boot=-; listen=-
+    else
+      state=$(systemctl is-active "$(unit_of "$n")" 2>/dev/null) || true
+      boot=$(systemctl is-enabled "$(unit_of "$n")" 2>/dev/null) || true
+      listen=${APP_PORT:+${APP_BIND:-0.0.0.0}:$APP_PORT}
+    fi
     if [[ $APP_RELEASES == yes ]]; then rel=$(basename "$(readlink -f "$APPS_ROOT/$n/current" 2>/dev/null || echo -)"); else rel=$APP_WORKDIR; fi
-    case $state in active) col=$G ;; failed) col=$R ;; activating|deactivating|reloading) col=$Y ;; *) col=$D ;; esac
-    printf -v s '%-11s' "${state:-unknown}"
-    printf '%-20s %-7s %s%s%s %-9s %-6s %s\n' "$n" "$APP_TYPE" "$col" "$s" "$N" "${boot:--}" "${APP_PORT:--}" "$rel"
+    case $state in active|served) col=$G ;; failed) col=$R ;; activating|deactivating|reloading|no-nginx) col=$Y ;; *) col=$D ;; esac
+    printf -v s '%-10s' "${state:-unknown}"
+    printf '%-16s %-7s %s%s%s %-9s %-21s %-28s %s\n' "$n" "$APP_TYPE" "$col" "$s" "$N" "${boot:--}" "${listen:--}" "$(app_url)" "$rel"
   done
 }
 
 cmd_status() {
-  local name=${POS[0]:-}
+  local name=${POS[0]:-} mem
   [[ -n $name ]] || { cmd_list; return 0; }
   check_unit_arg "$name"; name=${name%.service}
   if is_managed "$name"; then
     load_conf "$name"
     printf '%s%s%s\n' "$BO" "$name" "$N"
-    printf '  %-10s %s\n' Type "$APP_TYPE" User "$APP_USER" Port "${APP_PORT:--}"
-    if [[ $APP_TYPE == exec ]]; then printf '  %-10s %s\n' Command "$APP_EXEC"; else printf '  %-10s %s\n' Entry "$APP_ENTRY"; fi
+    printf '  %-10s %s\n' Type "$APP_TYPE"
+    if [[ $APP_TYPE != static ]]; then
+      printf '  %-10s %s\n' User "$APP_USER" Listen "${APP_PORT:+${APP_BIND:-0.0.0.0}:$APP_PORT}"
+      if [[ $APP_TYPE == exec ]]; then printf '  %-10s %s\n' Command "$APP_EXEC"; else printf '  %-10s %s\n' Entry "$APP_ENTRY"; fi
+    fi
     if [[ $APP_RELEASES == yes ]]; then printf '  %-10s %s\n' Release "$(basename "$(readlink -f "$APPS_ROOT/$name/current" 2>/dev/null || echo -)")"; fi
-    printf '  %-10s %s\n' Folder "$APP_WORKDIR" Data "$APPS_ROOT/$name/data" Env "$(env_of "$name")"
-    if [[ $APP_TYPE == node ]]; then printf '  %-10s %s\n' Node "$(node_bin "$APP_RUNTIME" 2>/dev/null || echo 'NOT FOUND')"; fi
-    if [[ $APP_TYPE == dotnet && $APP_ENTRY == *.dll ]]; then printf '  %-10s %s\n' Dotnet "$(dotnet_bin 2>/dev/null || echo 'NOT FOUND')"; fi
+    printf '  %-10s %s\n' Folder "$APP_WORKDIR"
+    [[ -n $APP_DOMAIN ]] && printf '  %-10s %s\n' URL "$(app_url)" Nginx "$(nginx_file "$APP_DOMAIN")"
+    if [[ $APP_TYPE != static ]]; then
+      printf '  %-10s %s\n' Data "$APPS_ROOT/$name/data" Env "$(env_of "$name")"
+      [[ -n $APP_WRITABLE ]] && printf '  %-10s %s\n' Writable "$APP_WRITABLE (stored in data/)"
+      printf '  %-10s %s\n' Hardened "${APP_HARDEN:-yes}"
+      mem=$(systemctl show -p MemoryCurrent --value "$(unit_of "$name")" 2>/dev/null) || true
+      [[ $mem =~ ^[0-9]+$ ]] && mem=$(human "$mem") || mem="-"
+      printf '  %-10s %s\n' Memory "$mem used${APP_MEMORY:+ / limit $APP_MEMORY}" CPU "${APP_CPU:-no limit}"
+      if [[ $APP_TYPE == node ]]; then printf '  %-10s %s\n' Node "$(node_bin "$APP_RUNTIME" 2>/dev/null || echo 'NOT FOUND')"; fi
+      if [[ $APP_TYPE == dotnet && $APP_ENTRY == *.dll ]]; then printf '  %-10s %s\n' Dotnet "$(dotnet_bin 2>/dev/null || echo 'NOT FOUND')"; fi
+    fi
     [[ -n $APP_HEALTH ]] && printf '  %-10s %s\n' Health "$APP_HEALTH"
     echo
+    if [[ $APP_TYPE == static ]]; then
+      echo "  nginx: $(systemctl is-active nginx 2>/dev/null || true)"
+      return 0
+    fi
   fi
   systemctl status --no-pager -l -n 20 "$(unit_of "$name")" || true
 }
@@ -747,14 +1261,26 @@ cmd_logs() {
   if [[ $OPT_ERRORS == 1 ]]; then filter='error|exception|fail|crit|fatal|unhandled|panic'; fi
   if [[ -n $OPT_GREP ]]; then filter=${filter:+$filter|}$OPT_GREP; fi
 
-  if [[ $OPT_FILES == 1 ]]; then
-    load_conf "$name"
-    local f
+  if is_managed "$name"; then load_conf "$name"; fi
+  local f=""
+  if [[ ${APP_TYPE:-} == static ]]; then
+    # static sites: nginx access log (or error log with --errors)
+    [[ -n $APP_DOMAIN ]] || die "$name isn't served by nginx yet — no logs"
+    f="$NGINX_LOG_DIR/runix-$APP_DOMAIN.access.log"
+    [[ $OPT_ERRORS == 1 ]] && f="$NGINX_LOG_DIR/runix-$APP_DOMAIN.error.log" filter=${OPT_GREP:-}
+  elif [[ $OPT_FILES == 1 ]]; then
+    is_managed "$name" || die "'$name' is not managed by $PROG"
     f=$(find "$APP_WORKDIR/logs" "$APP_WORKDIR/Logs" "$APPS_ROOT/$name/data" -maxdepth 2 -type f \( -name '*.log' -o -name '*.txt' -o -name '*.json' \) \
           -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-) || true
     [[ -n $f ]] || die "no log files found under $APP_WORKDIR/logs or $APPS_ROOT/$name/data"
+  fi
+  if [[ -n $f ]]; then
+    [[ -r $f ]] || die "can't read $f"
     echo "${D}── $f ──${N}"
-    if [[ $OPT_FOLLOW == 1 ]]; then tail -n "$OPT_LINES" -F "$f"; else tail -n "$OPT_LINES" "$f"; fi
+    if [[ $OPT_FOLLOW == 1 ]]; then
+      if [[ -n $filter ]]; then tail -n "$OPT_LINES" -F "$f" | grep --line-buffered -Ei -- "$filter" || true; else tail -n "$OPT_LINES" -F "$f"; fi
+    elif [[ -n $filter ]]; then grep -Ei -- "$filter" "$f" | tail -n "$OPT_LINES" || true
+    else tail -n "$OPT_LINES" "$f"; fi
     return 0
   fi
 
@@ -778,31 +1304,38 @@ cmd_logs() {
 }
 
 cmd_remove() {
-  local name=${POS[0]:-} unitf
+  local name=${POS[0]:-} unitf domain=""
   [[ -n $name ]] || die "usage: $PROG remove <name> [--purge] [--yes]"
   check_unit_arg "$name"; name=${name%.service}
   need_root
+  take_lock "$name"
   unitf="$UNIT_DIR/$(unit_of "$name")"
   if is_managed "$name"; then
     load_conf "$name"
+    domain=$APP_DOMAIN
     if [[ $OPT_PURGE == 1 ]]; then
-      confirm "Remove service '$name' AND delete $APPS_ROOT/$name (all releases + data) and its env vars?" || { echo "cancelled"; return 0; }
+      confirm "Remove '$name' AND delete $APPS_ROOT/$name (all releases + data) and its env vars?" || { echo "cancelled"; return 0; }
     else
-      confirm "Remove service '$name'? (files in $APPS_ROOT/$name are kept)" || { echo "cancelled"; return 0; }
+      confirm "Remove '$name'? (files in $APPS_ROOT/$name are kept)" || { echo "cancelled"; return 0; }
     fi
   else
     [[ -f $unitf ]] || die "'$name' is not managed by $PROG and $unitf doesn't exist"
     warn "'$name' was not created by $PROG"
     confirm "Stop it and delete $unitf anyway?" || { echo "cancelled"; return 0; }
   fi
-  systemctl disable --now "$(unit_of "$name")" 2>/dev/null || true
-  rm -f -- "$unitf"
-  systemctl daemon-reload
-  systemctl reset-failed "$(unit_of "$name")" 2>/dev/null || true
+  hist_begin "$name" remove "$([[ $OPT_PURGE == 1 ]] && echo purge)"
+  if [[ ${APP_TYPE:-} != static ]]; then
+    systemctl disable --now "$(unit_of "$name")" 2>/dev/null || true
+    rm -f -- "$unitf"
+    systemctl daemon-reload
+    systemctl reset-failed "$(unit_of "$name")" 2>/dev/null || true
+  fi
   if is_managed "$name"; then
     rm -f -- "$(conf_of "$name")"
+    if [[ -n $domain ]]; then nginx_apply "$domain"; fi
     if [[ $OPT_PURGE == 1 ]]; then
-      rm -rf -- "${APPS_ROOT:?}/$name"
+      [[ $APP_RELEASES == yes || $APP_TYPE == exec ]] && rm -rf -- "${APPS_ROOT:?}/$name"
+      [[ $APP_RELEASES == yes || $APP_TYPE == exec ]] || rm -rf -- "${APPS_ROOT:?}/$name/data"
       rm -f -- "$(env_of "$name")"
       if [[ $APP_USER_CREATED == yes && $APP_USER != root ]]; then userdel "$APP_USER" 2>/dev/null && ok "removed user $APP_USER" || true; fi
       ok "$name removed and purged"
@@ -812,6 +1345,67 @@ cmd_remove() {
   else
     ok "$name removed"
   fi
+  hist_done ok
+}
+
+cmd_history() {
+  local name=${POS[0]:-} f="$LOG_DIR/history.log"
+  [[ -f $f ]] || { echo "No history yet ($f)."; return 0; }
+  if [[ -n $name ]]; then grep -F " app=$name " "$f" | tail -n "$OPT_LINES" || true
+  else tail -n "$OPT_LINES" "$f"; fi | sed -E \
+    -e "s/result=(ok)/result=${G}\1${N}/" -e "s/result=(failed|rolled-back)/result=${R}\1${N}/"
+}
+
+journal_limit() { sed -n 's/^SystemMaxUse=//p' "$JOURNALD_DIR/runix.conf" 2>/dev/null; }
+
+cmd_disk() {
+  local n base rels size data failed
+  if [[ -n $OPT_JOURNAL_MAX ]]; then
+    need_root
+    mkdir -p "$JOURNALD_DIR"
+    printf '# Managed by %s — caps the systemd journal (all logs) so it cannot fill the disk\n[Journal]\nSystemMaxUse=%s\nSystemKeepFree=%sM\n' \
+      "$PROG" "$OPT_JOURNAL_MAX" "$MIN_FREE_MB" >"$JOURNALD_DIR/runix.conf"
+    systemctl restart systemd-journald 2>/dev/null || warn "could not restart systemd-journald"
+    journalctl --vacuum-size="$OPT_JOURNAL_MAX" >/dev/null 2>&1 || true
+    ok "journal (all service logs) is now capped at $OPT_JOURNAL_MAX"
+    log_history "-" journal-limit ok "max=$OPT_JOURNAL_MAX"
+    return 0
+  fi
+  echo "${BO}Disk${N}"
+  df -h "$(d=$APPS_ROOT; while [[ ! -d $d ]]; do d=$(dirname "$d"); done; echo "$d")" | sed 's/^/  /'
+  echo; echo "${BO}Logs (journal)${N}"
+  echo "  $(journalctl --disk-usage 2>/dev/null | sed 's/^Archived and active journals take up //' || echo unknown)   limit: $(journal_limit || true)"
+  [[ -n $(journal_limit) ]] || echo "  ${Y}no runix limit set — cap it with: $PROG disk --journal-max 1G${N}"
+  echo; echo "${BO}Apps${N}  ($APPS_ROOT)"
+  printf "  ${BO}%-18s %-9s %-10s %-10s %s${N}\n" APP RELEASES "RELEASE MB" "DATA MB" FAILED
+  for n in $(managed_apps); do
+    base="$APPS_ROOT/$n"
+    rels=$(list_releases "$base" | wc -l)
+    size=$(du -sm "$base/releases" 2>/dev/null | cut -f1)
+    data=$(du -sm "$base/data" 2>/dev/null | cut -f1)
+    failed=$(find "$base/releases" -maxdepth 1 -name '*.failed' 2>/dev/null | wc -l)
+    printf '  %-18s %-9s %-10s %-10s %s\n' "$n" "$rels" "${size:-0}" "${data:-0}" "$failed"
+  done
+  echo; echo "  free space with: $PROG cleanup [app] [--keep 2]"
+}
+
+cmd_cleanup() {
+  local targets=() n base before after
+  need_root
+  if [[ -n ${POS[0]:-} && ${POS[0]} != all ]]; then targets=("${POS[0]}"); else mapfile -t targets < <(managed_apps); fi
+  for n in "${targets[@]}"; do
+    load_conf "$n"; [[ $APP_RELEASES == yes ]] || continue
+    take_lock "$n"
+    base="$APPS_ROOT/$n"
+    before=$(du -sm "$base/releases" 2>/dev/null | cut -f1)
+    find "$base/releases" -mindepth 1 -maxdepth 1 -type d -name '*.failed' -exec rm -rf -- {} +
+    prune_releases "$base" "$OPT_KEEP"
+    after=$(du -sm "$base/releases" 2>/dev/null | cut -f1)
+    ok "$n: kept $(list_releases "$base" | wc -l) release(s), freed $(( ${before:-0} - ${after:-0} )) MB"
+    log_history "$n" cleanup ok "keep=$OPT_KEEP"
+  done
+  local lim; lim=$(journal_limit)
+  if [[ -n $lim ]]; then journalctl --vacuum-size="$lim" >/dev/null 2>&1 || true; fi
 }
 
 # ───────────────────────────── runtime management ─────────────────────────────
@@ -917,12 +1511,16 @@ cmd_runtime() {
     install|add)
       need_root
       [[ ${#POS[@]} -ge 2 ]] || die "usage: $PROG runtime install <file.tar.gz|.tar.xz>... [--default]"
+      take_lock runtime
       for f in "${POS[@]:1}"; do
         [[ -f $f ]] || die "file not found: $f"
         f=$(readlink -f "$f")
         check_arch "$(basename "$f")"
         kind=$(runtime_kind "$f")
+        check_disk "$RUNTIME_ROOT" "$(pkg_size "$f")" "$(basename "$f")"
+        hist_begin runtime install "file=$(basename "$f")"
         case $kind in dotnet) install_dotnet "$f" ;; node) install_node "$f" ;; *) die "--kind must be dotnet or node" ;; esac
+        hist_done ok
       done ;;
     list|ls)
       echo "${BO}.NET${N}  ($DOTNET_HOME)"
@@ -976,7 +1574,7 @@ cmd_runtime() {
 cmd_doctor() {
   local c
   echo "${BO}$PROG $VERSION${N}"
-  for c in systemctl journalctl tar useradd curl unzip python3 xz; do
+  for c in systemctl journalctl tar useradd curl unzip python3 xz flock ss nginx; do
     if command -v "$c" >/dev/null; then ok "$c"; else warn "$c not found"; fi
   done
   if [[ -d /run/systemd/system ]]; then ok "systemd is running"; else warn "systemd doesn't seem to be PID 1 here (container?)"; fi
@@ -984,6 +1582,11 @@ cmd_doctor() {
   echo "  apps:     $APPS_ROOT"
   echo "  config:   $APPS_CONF"
   echo "  runtimes: $RUNTIME_ROOT"
+  echo "  history:  $LOG_DIR/history.log"
+  [[ -n $(journal_limit) ]] || warn "journal size is not capped — run: $PROG disk --journal-max 1G"
+  local d=$APPS_ROOT; while [[ ! -d $d ]]; do d=$(dirname "$d"); done
+  local free; free=$(df -PB1M "$d" | awk 'NR==2{print $4}')
+  if [[ ${free:-0} -lt $((MIN_FREE_MB * 2)) ]]; then warn "only ${free} MB free on $(df -P "$d" | awk 'NR==2{print $6}')"; else ok "${free} MB free"; fi
   echo
   POS=(list); cmd_runtime
 }
@@ -1008,7 +1611,7 @@ pick_app() {
   printf -v "$1" '%s' "$a"
 }
 
-run() { ( main "$@" ) || true; }
+run() { ( trap on_exit EXIT; main "$@" ) || true; }
 
 menu() {
   trap 'echo' INT
@@ -1024,6 +1627,8 @@ menu() {
   4) Stop                    9) Rollback
   5) Restart                10) Remove service
  11) Runtimes: list         12) Runtimes: install from file
+ 13) Put app behind nginx   14) Deploy history
+ 15) Disk usage             16) Clean up old releases
   0) Quit
 EOF
     read -r -p "Choose: " c || return 0
@@ -1041,6 +1646,11 @@ EOF
       10) pick_app name && run remove "$name" ;;
       11) run runtime list ;;
       12) ask f "Runtime file (dotnet-*.tar.gz / node-v*.tar.xz)" && run runtime install "$f" ;;
+      13) pick_app name && ask f "Domain or server IP" && ask src "Path (blank = /)" \
+            && run nginx "$name" --domain "$f" ${src:+--path "$src"} ;;
+      14) run history -n 30 ;;
+      15) run disk ;;
+      16) run cleanup ;;
       0|q|quit|exit) return 0 ;;
       *) echo "?" ;;
     esac
@@ -1050,26 +1660,37 @@ EOF
 # ───────────────────────────── help & main ─────────────────────────────
 usage() {
   cat <<EOF
-${BO}$PROG $VERSION${N} — deploy & manage .NET / Node.js apps as systemd services (works offline)
+${BO}$PROG $VERSION${N} — deploy & manage .NET / Node.js / static apps as systemd services (works offline)
 
 ${BO}Apps${N}
-  deploy  <name> <folder|.zip|.tar.gz>   Install or update an app (new release, restart, auto-rollback on failure)
-      --port N          sets ASPNETCORE_URLS (dotnet) / PORT (node)
+  deploy  <name> <folder|.zip|.tar.gz>   Install or update (new release, restart, auto-rollback on failure)
+      --port N          sets ASPNETCORE_URLS (dotnet) / PORT (node); checked for conflicts
+      --bind IP | --local | --public   listen address (default 0.0.0.0; --local = 127.0.0.1)
       --env KEY=VALUE   environment variable (repeatable)
-      --type dotnet|node|exec   --entry FILE   --exec 'CMD'   (normally auto-detected)
+      --memory 512M     hard memory limit         --cpu 50%   CPU limit (100% = one core)
+      --writable logs,wwwroot/uploads   folders the app may write; kept in data/ across releases
+      --no-harden       turn off the systemd security sandbox for this app
+      --type dotnet|node|static|exec   --entry FILE   --exec 'CMD'   (normally auto-detected)
       --runtime 20      pin a Node.js version     --user USER   run as (default: user named like the app)
       --health-url URL  must answer 2xx after start     --wait N   seconds to watch startup (default 5)
-      --keep N          releases to keep (default $KEEP_RELEASES)   --no-start   --no-rollback
+      --keep N          releases to keep (default $KEEP_RELEASES)   --no-start   --no-rollback   --force
   create  <name> --dir FOLDER [--entry F] | --exec 'CMD'   Service for an app that's already on disk
   start | stop | restart | enable | disable  <name>... | all
-  status  [name]                         Details + systemd status (no name = list)
+  status  [name]                         Details, memory use, systemd status (no name = list)
   list                                   All managed apps
   logs    <name> [-f] [-n 200] [--since '1 hour ago'] [--today] [--errors] [--grep TEXT] [--files]
   env     <name> [list | set K=V... | unset K... | edit] [--show] [--restart]
-  config  <name> [--port N] [--user U] [--entry F] [--runtime V] [--exec CMD] [--health-url URL] [--restart]
+  config  <name> [--port N] [--bind IP|--local|--public] [--memory 512M|none] [--cpu 50%|none]
+                 [--writable DIRS|none] [--harden|--no-harden] [--user U] [--entry F] [--runtime V] [--restart]
   releases <name>                        List kept releases
   rollback <name> [release]              Go back to the previous (or given) release
-  remove  <name> [--purge] [--yes]       Delete service (--purge also deletes files, env, user)
+  remove  <name> [--purge] [--yes]       Delete (--purge also deletes files, env, user)
+
+${BO}nginx${N}  (reverse proxy for apps, web server for static sites)
+  nginx   <app> --domain example.com|SERVER-IP [--path /api/] [--ssl-cert F --ssl-key F] [--max-body 50m]
+          Apps sharing a domain are combined (e.g. static site on /, API on /api/). The app is moved to 127.0.0.1.
+  nginx   <app> --off                    Take the app out of nginx
+  nginx                                  Show what is served where
 
 ${BO}Runtimes${N}  (bring the files on a USB stick / scp — nothing is downloaded)
   runtime install <file>...  [--default]   dotnet-runtime-*, aspnetcore-runtime-*, dotnet-sdk-*.tar.gz, node-v*-linux-*.tar.xz
@@ -1077,12 +1698,18 @@ ${BO}Runtimes${N}  (bring the files on a USB stick / scp — nothing is download
   runtime use node <version>
   runtime remove node <version> | dotnet <version>
 
+${BO}Disk & history${N}
+  disk                                   Free space, log size, per-app usage
+  disk --journal-max 1G                  Cap the systemd journal so logs can't fill the disk
+  cleanup [app] [--keep N]               Delete old/failed releases
+  history [app] [-n 50]                  Who deployed/changed what, when, and the result
+
 ${BO}Other${N}
   doctor          Check this server     self-install   Copy to $BIN_DIR/runix
   (no arguments)  Interactive menu
 
-Layout: $APPS_ROOT/<app>/{releases,current,shared,data}   config: $APPS_CONF   runtimes: $RUNTIME_ROOT
-Files in <app>/shared/ (e.g. appsettings.Production.json, .env) are copied into every new release.
+Layout: $APPS_ROOT/<app>/{releases,current,shared,data}   config: $APPS_CONF   history: $LOG_DIR/history.log
+Files in <app>/shared/ (e.g. appsettings.Production.json) are copied into every new release.
 EOF
 }
 
@@ -1107,6 +1734,10 @@ main() {
     rollback)        cmd_rollback ;;
     remove|rm|delete) cmd_remove ;;
     runtime|rt)      cmd_runtime ;;
+    nginx)           cmd_nginx ;;
+    history|hist)    cmd_history ;;
+    disk|df)         cmd_disk ;;
+    cleanup|clean)   cmd_cleanup ;;
     doctor)          cmd_doctor ;;
     self-install)    cmd_self_install ;;
     version|--version|-V) echo "$PROG $VERSION" ;;
