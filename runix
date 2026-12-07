@@ -1,0 +1,1118 @@
+#!/usr/bin/env bash
+#
+# runix — offline deploy & service manager for .NET and Node.js apps on systemd Linux.
+#
+#   runix deploy myapi ./publish.tar.gz --port 5000
+#   runix logs myapi -f
+#   runix runtime install ./dotnet-runtime-8.0.11-linux-x64.tar.gz
+#
+# Needs only: bash, systemd, coreutils, tar (+ unzip or python3 for .zip). No internet.
+#
+set -Eeuo pipefail
+
+VERSION="1.0.0"
+PROG="${0##*/}"
+
+APPS_ROOT="${RUNIX_APPS_ROOT:-/opt/apps}"
+CONF_DIR="${RUNIX_CONF_DIR:-/etc/runix}"
+UNIT_DIR="${RUNIX_UNIT_DIR:-/etc/systemd/system}"
+RUNTIME_ROOT="${RUNIX_RUNTIME_ROOT:-/opt/runtimes}"
+BIN_DIR="${RUNIX_BIN_DIR:-/usr/local/bin}"
+KEEP_RELEASES="${RUNIX_KEEP_RELEASES:-5}"
+
+APPS_CONF="$CONF_DIR/apps"
+DOTNET_HOME="$RUNTIME_ROOT/dotnet"
+NODE_HOME="$RUNTIME_ROOT/node"
+SYS_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+CONF_VARS=(APP_TYPE APP_ENTRY APP_EXEC APP_WORKDIR APP_USER APP_USER_CREATED APP_PORT APP_RUNTIME APP_DESC APP_RELEASES APP_HEALTH)
+
+# ───────────────────────────── output helpers ─────────────────────────────
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+  R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[1;34m' D=$'\e[2m' BO=$'\e[1m' N=$'\e[0m'
+else
+  R='' G='' Y='' B='' D='' BO='' N=''
+fi
+info() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
+ok()   { printf '%s ok %s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%swarn%s %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%serror%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+
+need_root() { [[ $EUID -eq 0 ]] || die "this needs root — run it with sudo"; }
+
+confirm() {
+  [[ ${ASSUME_YES:-0} == 1 ]] && return 0
+  [[ -t 0 ]] || die "confirmation needed; re-run with --yes"
+  local a; read -r -p "$1 [y/N] " a
+  [[ $a == [yY]* ]]
+}
+
+CLEANUP_DIR=""
+on_exit() { if [[ -n $CLEANUP_DIR && -d $CLEANUP_DIR ]]; then rm -rf -- "$CLEANUP_DIR"; fi; }
+trap on_exit EXIT
+
+# ───────────────────────────── names & config ─────────────────────────────
+check_name() {
+  [[ -n ${1:-} ]] || die "app name required"
+  [[ $1 =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || die "invalid app name '$1' (lowercase letters, digits, - and _; start with a letter)"
+}
+check_unit_arg() { [[ ${1:-} =~ ^[A-Za-z0-9@_.:-]+$ ]] || die "invalid service name '${1:-}'"; }
+
+unit_of()    { echo "${1%.service}.service"; }
+conf_of()    { echo "$APPS_CONF/${1%.service}.conf"; }
+env_of()     { echo "$APPS_CONF/${1%.service}.env"; }
+is_managed() { [[ -f $(conf_of "$1") ]]; }
+unit_exists() { [[ -f $UNIT_DIR/$(unit_of "$1") ]] || systemctl cat "$(unit_of "$1")" >/dev/null 2>&1; }
+
+managed_apps() {
+  local f
+  for f in "$APPS_CONF"/*.conf; do [[ -e $f ]] && basename "$f" .conf; done
+  return 0
+}
+
+reset_conf() { local v; for v in "${CONF_VARS[@]}"; do printf -v "$v" '%s' ""; done; }
+
+load_conf() {
+  reset_conf
+  local f; f=$(conf_of "$1")
+  [[ -f $f ]] || die "'$1' is not managed by $PROG"
+  # shellcheck source=/dev/null
+  source "$f"
+}
+
+save_conf() {
+  local f v; f=$(conf_of "$1")
+  mkdir -p "$APPS_CONF"
+  {
+    echo "# $PROG config for '$1' — change with: $PROG config $1 --port ... (don't hand-edit unit files)"
+    for v in "${CONF_VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done
+  } >"$f.tmp"
+  mv "$f.tmp" "$f"
+}
+
+# ───────────────────────────── argument parsing ─────────────────────────────
+parse_args() {
+  POS=() OPT_ENVS=()
+  OPT_TYPE='' OPT_ENTRY='' OPT_EXEC='' OPT_DIR='' OPT_PORT='' OPT_USER='' OPT_DESC='' OPT_RUNTIME='' OPT_HEALTH=''
+  OPT_WAIT=5 OPT_KEEP=$KEEP_RELEASES OPT_LINES=100 OPT_SINCE='' OPT_UNTIL='' OPT_GREP=''
+  OPT_NO_START=0 OPT_NO_ROLLBACK=0 OPT_FOLLOW=0 OPT_ERRORS=0 OPT_FILES=0 OPT_PURGE=0 OPT_FORCE=0
+  OPT_DEFAULT=0 OPT_SHOW=0 OPT_RESTART=0 OPT_KIND=''
+  ASSUME_YES=${ASSUME_YES:-0}
+  need() { [[ $# -ge 2 ]] || die "option $1 needs a value"; }
+  while (($#)); do
+    if [[ $1 == --*=* ]]; then set -- "${1%%=*}" "${1#*=}" "${@:2}"; fi
+    case $1 in
+      --type)        need "$@"; OPT_TYPE=$2; shift ;;
+      --entry)       need "$@"; OPT_ENTRY=$2; shift ;;
+      --exec)        need "$@"; OPT_EXEC=$2; shift ;;
+      --dir)         need "$@"; OPT_DIR=$2; shift ;;
+      --port)        need "$@"; OPT_PORT=$2; shift ;;
+      --user)        need "$@"; OPT_USER=$2; shift ;;
+      --desc)        need "$@"; OPT_DESC=$2; shift ;;
+      --runtime)     need "$@"; OPT_RUNTIME=${2#v}; shift ;;
+      --env)         need "$@"; OPT_ENVS+=("$2"); shift ;;
+      --health-url)  need "$@"; OPT_HEALTH=$2; shift ;;
+      --wait)        need "$@"; OPT_WAIT=$2; shift ;;
+      --keep)        need "$@"; OPT_KEEP=$2; shift ;;
+      --kind)        need "$@"; OPT_KIND=$2; shift ;;
+      -n|--lines)    need "$@"; OPT_LINES=$2; shift ;;
+      --since)       need "$@"; OPT_SINCE=$2; shift ;;
+      --until)       need "$@"; OPT_UNTIL=$2; shift ;;
+      --grep)        need "$@"; OPT_GREP=$2; shift ;;
+      --today)       OPT_SINCE=today ;;
+      -f|--follow)   OPT_FOLLOW=1 ;;
+      -e|--errors)   OPT_ERRORS=1 ;;
+      --files)       OPT_FILES=1 ;;
+      --no-start)    OPT_NO_START=1 ;;
+      --no-rollback) OPT_NO_ROLLBACK=1 ;;
+      --purge)       OPT_PURGE=1 ;;
+      --force)       OPT_FORCE=1 ;;
+      --default)     OPT_DEFAULT=1 ;;
+      --show)        OPT_SHOW=1 ;;
+      --restart)     OPT_RESTART=1 ;;
+      -y|--yes)      ASSUME_YES=1 ;;
+      -h|--help)     usage; exit 0 ;;
+      --)            shift; POS+=("$@"); break ;;
+      -?*)           die "unknown option '$1' (see: $PROG help)" ;;
+      *)             POS+=("$1") ;;
+    esac
+    shift
+  done
+  [[ -z $OPT_PORT || $OPT_PORT =~ ^[0-9]{1,5}$ ]] || die "--port must be a number"
+  [[ $OPT_WAIT =~ ^[0-9]+$ ]]  || die "--wait must be a number of seconds"
+  [[ $OPT_KEEP =~ ^[0-9]+$ && $OPT_KEEP -ge 1 ]] || die "--keep must be 1 or more"
+  [[ $OPT_LINES =~ ^[0-9]+$ ]] || die "--lines must be a number"
+  [[ -z $OPT_TYPE || $OPT_TYPE =~ ^(dotnet|node|exec)$ ]] || die "--type must be dotnet, node or exec"
+  return 0
+}
+
+# ───────────────────────────── packages ─────────────────────────────
+looks_like_app() {
+  [[ -f $1/package.json ]] || compgen -G "$1/*.runtimeconfig.json" >/dev/null || compgen -G "$1/*.dll" >/dev/null
+}
+
+extract_to() {
+  local src=$1 dest=$2
+  mkdir -p "$dest"
+  if [[ -d $src ]]; then
+    cp -a "$src/." "$dest/"
+  else
+    case ${src,,} in
+      *.zip)
+        if command -v unzip >/dev/null; then unzip -q "$src" -d "$dest"
+        elif command -v python3 >/dev/null; then python3 -m zipfile -e "$src" "$dest"
+        else die "need 'unzip' or 'python3' to open .zip files (or ship a .tar.gz)"; fi ;;
+      *.tar.gz|*.tgz)   tar -xzf "$src" -C "$dest" ;;
+      *.tar.xz|*.txz)   tar -xJf "$src" -C "$dest" ;;
+      *.tar.bz2|*.tbz2) tar -xjf "$src" -C "$dest" ;;
+      *.tar)            tar -xf  "$src" -C "$dest" ;;
+      *) die "unsupported package: $src (use a folder, .zip, .tar.gz or .tar.xz)" ;;
+    esac
+  fi
+  # Unwrap a single top-level folder (archive made as "tar czf app.tgz publish/")
+  local items=()
+  mapfile -t items < <(find "$dest" -mindepth 1 -maxdepth 1)
+  if [[ ${#items[@]} -eq 1 && -d ${items[0]} ]] && looks_like_app "${items[0]}"; then
+    local tmp="$dest/.unwrap-$$"
+    mv "${items[0]}" "$tmp"
+    find "$tmp" -mindepth 1 -maxdepth 1 -exec mv -t "$dest" {} +
+    rmdir "$tmp"
+  fi
+}
+
+detect_type() {
+  if compgen -G "$1/*.runtimeconfig.json" >/dev/null; then echo dotnet
+  elif [[ -f $1/package.json ]]; then echo node
+  fi
+}
+
+detect_dotnet_entry() {
+  local d=$1 base rcs=()
+  mapfile -t rcs < <(cd "$d" && compgen -G "*.runtimeconfig.json")
+  [[ ${#rcs[@]} -gt 0 ]] || return 0
+  if [[ ${#rcs[@]} -gt 1 ]]; then warn "several apps in package: ${rcs[*]} — pick one with --entry"; return 0; fi
+  base=${rcs[0]%.runtimeconfig.json}
+  if grep -q '"includedFrameworks"' "$d/${rcs[0]}" && [[ -f $d/$base ]]; then echo "$base"   # self-contained
+  elif [[ -f $d/$base.dll ]]; then echo "$base.dll"
+  fi
+}
+
+detect_node_entry() {
+  local d=$1 main="" c
+  if [[ -f $d/package.json ]]; then
+    main=$(sed -n 's/^[[:space:]]*"main"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$d/package.json" | head -n1)
+  fi
+  for c in "$main" dist/main.js dist/index.js dist/server.js server.js index.js app.js main.js build/index.js; do
+    c=${c#./}
+    if [[ -n $c && -f $d/$c ]]; then echo "$c"; return 0; fi
+  done
+}
+
+# Fail early if the .NET framework the app was built for isn't installed.
+check_dotnet_frameworks() {
+  local d=$1 entry=$2 rc b pair fw ver have missing=0
+  rc="$d/${entry%.dll}.runtimeconfig.json"
+  [[ -f $rc ]] || return 0
+  grep -q '"includedFrameworks"' "$rc" && return 0
+  b=$(dotnet_bin) || die "no .NET runtime installed — run: $PROG runtime install dotnet-runtime-X.Y.Z-linux-x64.tar.gz"
+  have=$("$b" --list-runtimes 2>/dev/null || true)
+  while read -r pair; do
+    [[ -n $pair ]] || continue
+    fw=$(sed 's/.*"name":"\([^"]*\)".*/\1/' <<<"$pair")
+    ver=$(sed 's/.*"version":"\([^"]*\)".*/\1/' <<<"$pair")
+    if ! grep -q "^$fw ${ver%%.*}\." <<<"$have"; then
+      warn "app needs $fw ${ver%%.*}.x (built against $ver) — not installed"
+      missing=1
+    fi
+  done < <(tr -d ' \t\r\n' <"$rc" | grep -o '"name":"Microsoft\.[A-Za-z.]*","version":"[^"]*"' || true)
+  if [[ $missing == 1 ]]; then
+    echo "  installed runtimes:" >&2; sed 's/^/    /' <<<"${have:-    (none)}" >&2
+    [[ $OPT_FORCE == 1 ]] || die "install the matching runtime first (aspnetcore-runtime-* for web apps), or pass --force"
+  fi
+  return 0
+}
+
+# ───────────────────────────── runtimes ─────────────────────────────
+dotnet_bin() {
+  if [[ -x $DOTNET_HOME/dotnet ]]; then echo "$DOTNET_HOME/dotnet"
+  elif command -v dotnet >/dev/null; then command -v dotnet
+  else return 1; fi
+}
+
+node_dir_for() {
+  local v=${1#v} m
+  m=$(ls -1d "$NODE_HOME/v$v" "$NODE_HOME/v$v".* 2>/dev/null | sort -V | tail -n1) || true
+  [[ -n $m ]] || return 1
+  echo "$m"
+}
+
+node_bin() {
+  local d
+  if [[ -n ${1:-} ]]; then d=$(node_dir_for "$1") || return 1; echo "$d/bin/node"
+  elif [[ -x $NODE_HOME/current/bin/node ]]; then echo "$NODE_HOME/current/bin/node"
+  elif command -v node >/dev/null; then command -v node
+  else return 1; fi
+}
+
+# ───────────────────────────── systemd unit ─────────────────────────────
+build_exec() {
+  local b
+  case $APP_TYPE in
+    dotnet)
+      if [[ $APP_ENTRY == *.dll ]]; then
+        b=$(dotnet_bin) || die "no .NET runtime found — run: $PROG runtime install dotnet-runtime-X.Y.Z-linux-x64.tar.gz"
+        EXEC_LINE="$b \"$APP_WORKDIR/$APP_ENTRY\""
+      else
+        EXEC_LINE="\"$APP_WORKDIR/$APP_ENTRY\""
+      fi ;;
+    node)
+      b=$(node_bin "$APP_RUNTIME") || die "Node.js${APP_RUNTIME:+ v$APP_RUNTIME} not found — run: $PROG runtime install node-vX.Y.Z-linux-x64.tar.xz"
+      EXEC_LINE="$b \"$APP_WORKDIR/$APP_ENTRY\"" ;;
+    exec)
+      EXEC_LINE=$APP_EXEC ;;
+    *) die "unknown app type '$APP_TYPE'" ;;
+  esac
+}
+
+write_unit() {
+  local name=$1 unit envf extra="" nb path=$SYS_PATH
+  unit="$UNIT_DIR/$(unit_of "$name")"
+  envf=$(env_of "$name")
+  build_exec
+
+  if [[ $APP_TYPE != dotnet ]] && nb=$(node_bin "$APP_RUNTIME" 2>/dev/null); then path="$(dirname "$nb"):$SYS_PATH"; fi
+  if [[ -x $DOTNET_HOME/dotnet ]]; then path="$DOTNET_HOME:$path"; extra+="Environment=DOTNET_ROOT=$DOTNET_HOME"$'\n'; fi
+
+  case $APP_TYPE in
+    dotnet)
+      extra+="Environment=ASPNETCORE_ENVIRONMENT=Production"$'\n'
+      extra+="Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1"$'\n'
+      extra+="Environment=DOTNET_NOLOGO=1"$'\n'
+      if [[ -n $APP_PORT ]]; then extra+="Environment=ASPNETCORE_URLS=http://0.0.0.0:$APP_PORT"$'\n'; fi ;;
+    node)
+      extra+="Environment=NODE_ENV=production"$'\n'
+      if [[ -n $APP_PORT ]]; then extra+="Environment=PORT=$APP_PORT"$'\n'; fi ;;
+    exec)
+      if [[ -n $APP_PORT ]]; then extra+="Environment=PORT=$APP_PORT"$'\n'; fi ;;
+  esac
+
+  mkdir -p "$UNIT_DIR"
+  cat >"$unit.tmp" <<EOF
+# Managed by $PROG — regenerated on every deploy/config.
+# Change settings with '$PROG config $name ...' and env vars with '$PROG env $name set KEY=VALUE'.
+[Unit]
+Description=${APP_DESC:-$name ($APP_TYPE app)}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$APP_USER
+WorkingDirectory=$APP_WORKDIR
+ExecStart=$EXEC_LINE
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+SyslogIdentifier=$name
+LimitNOFILE=65536
+Environment=PATH=$path
+Environment=HOME=$APPS_ROOT/$name/data
+Environment=APP_DATA_DIR=$APPS_ROOT/$name/data
+${extra}EnvironmentFile=-$envf
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  if [[ -f $unit ]] && cmp -s "$unit.tmp" "$unit"; then
+    rm -f "$unit.tmp"
+  else
+    mv "$unit.tmp" "$unit"
+    systemctl daemon-reload
+  fi
+}
+
+ensure_user() {
+  local u=$1 home=$2 nl
+  [[ $u == root ]] && return 0
+  id -u "$u" >/dev/null 2>&1 && return 0
+  nl=$(command -v nologin || echo /usr/sbin/nologin)
+  useradd --system --user-group --home-dir "$home" --no-create-home --shell "$nl" "$u" \
+    || die "could not create user '$u' (pass --user <existing-user>)"
+  APP_USER_CREATED=yes
+  ok "created system user '$u'"
+}
+
+# ───────────────────────────── health & releases ─────────────────────────────
+health_check() {
+  local unit n0 n1 i state
+  unit=$(unit_of "$1")
+  n0=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
+  for ((i = 0; i < OPT_WAIT; i++)); do
+    sleep 1
+    state=$(systemctl is-active "$unit" 2>/dev/null) || true
+    [[ $state == failed ]] && break
+  done
+  state=$(systemctl is-active "$unit" 2>/dev/null) || true
+  n1=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
+  [[ $state == active && $n1 == "$n0" ]] || return 1
+  if [[ -n ${APP_HEALTH:-} ]]; then
+    if ! command -v curl >/dev/null; then warn "curl not installed — skipping health URL check"; return 0; fi
+    for ((i = 0; i < 15; i++)); do
+      curl -fsS -o /dev/null --max-time 3 "$APP_HEALTH" 2>/dev/null && return 0
+      sleep 1
+    done
+    warn "health URL did not answer OK: $APP_HEALTH"
+    return 1
+  fi
+  return 0
+}
+
+restart_and_check() { systemctl restart "$(unit_of "$1")" || true; health_check "$1"; }
+
+show_fail_logs() {
+  echo "${D}──── last log lines ────${N}" >&2
+  journalctl -u "$(unit_of "$1")" -n "${2:-30}" --no-pager -o short-iso >&2 || true
+  echo "${D}────────────────────────${N}" >&2
+}
+
+switch_current() { ln -sfn "$2" "$1/current.new" && mv -Tf "$1/current.new" "$1/current"; }
+
+# Good releases only; releases that failed to start are renamed to <id>.failed
+list_releases() { find "$1/releases" -mindepth 1 -maxdepth 1 -type d ! -name '*.failed' 2>/dev/null | sort; }
+
+mark_failed() {
+  find "$(dirname "$1")" -mindepth 1 -maxdepth 1 -type d -name '*.failed' -exec rm -rf -- {} + 2>/dev/null || true
+  mv -- "$1" "$1.failed"
+  echo "$1.failed"
+}
+
+prune_releases() {
+  local base=$1 keep=$2 cur rels=() i n
+  cur=$(readlink -f "$base/current" 2>/dev/null || true)
+  mapfile -t rels < <(list_releases "$base")
+  n=${#rels[@]}
+  for ((i = 0; i < n - keep; i++)); do
+    [[ ${rels[i]} == "$cur" ]] && continue
+    rm -rf -- "${rels[i]}"
+  done
+  return 0
+}
+
+# ───────────────────────────── env vars ─────────────────────────────
+env_set() {
+  local name=$1 f kv k v; shift
+  f=$(env_of "$name"); mkdir -p "$APPS_CONF"; touch "$f"; chmod 600 "$f"
+  for kv in "$@"; do
+    [[ $kv == *=* ]] || die "expected KEY=VALUE, got '$kv'"
+    k=${kv%%=*}; v=${kv#*=}
+    [[ $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "invalid variable name '$k' (use __ instead of : for .NET sections)"
+    v=${v//\\/\\\\}; v=${v//\"/\\\"}
+    { grep -v -e "^$k=" "$f" || true; printf '%s="%s"\n' "$k" "$v"; } >"$f.tmp"
+    mv "$f.tmp" "$f"; chmod 600 "$f"
+    ok "set $k"
+  done
+}
+
+env_unset() {
+  local name=$1 f k; shift
+  f=$(env_of "$name"); [[ -f $f ]] || return 0
+  for k in "$@"; do
+    { grep -v -e "^$k=" "$f" || true; } >"$f.tmp"; mv "$f.tmp" "$f"; chmod 600 "$f"
+    ok "removed $k"
+  done
+}
+
+env_list() {
+  local f line k; f=$(env_of "$1")
+  if [[ ! -s $f ]]; then echo "  (no variables set)"; return 0; fi
+  while IFS= read -r line; do
+    [[ -z $line || $line == \#* ]] && continue
+    k=${line%%=*}
+    if [[ $OPT_SHOW == 0 && ${k^^} =~ (PASS|SECRET|TOKEN|KEY|CONNECTION|PWD) ]]; then
+      echo "  $k=******"
+    else
+      echo "  $line"
+    fi
+  done <"$f"
+  [[ $OPT_SHOW == 1 ]] || echo "${D}  (secrets hidden — add --show to reveal)${N}"
+}
+
+# ───────────────────────────── commands ─────────────────────────────
+cmd_deploy() {
+  local name=${POS[0]:-} src=${POS[1]:-} base rel prev=""
+  check_name "$name"
+  [[ -n $src ]] || die "usage: $PROG deploy <name> <folder|.zip|.tar.gz> [options]"
+  [[ -e $src ]] || die "not found: $src"
+  need_root
+  src=$(readlink -f "$src")
+  base="$APPS_ROOT/$name"
+
+  if is_managed "$name"; then
+    load_conf "$name"
+    [[ $APP_RELEASES == yes ]] || die "'$name' runs from a fixed folder ($APP_WORKDIR) made with 'create' — use another name, or remove it first"
+    info "Updating $name"
+  else
+    reset_conf
+    if unit_exists "$name"; then die "a service called '$name' already exists and isn't managed by $PROG"; fi
+    info "New app $name"
+  fi
+
+  rel="$base/releases/$(date +%Y%m%d-%H%M%S)"
+  [[ -e $rel ]] && rel+="-$$"
+  mkdir -p "$base/releases" "$base/shared" "$base/data"
+  CLEANUP_DIR=$rel
+  info "Unpacking $(basename "$src")"
+  extract_to "$src" "$rel"
+
+  if [[ -n $OPT_EXEC ]]; then APP_TYPE=exec; APP_EXEC=$OPT_EXEC; fi
+  if [[ -n $OPT_TYPE ]]; then APP_TYPE=$OPT_TYPE; fi
+  if [[ -z $APP_TYPE ]]; then APP_TYPE=$(detect_type "$rel"); fi
+  [[ -n $APP_TYPE ]] || die "can't tell what this app is (no *.runtimeconfig.json or package.json) — pass --type dotnet|node, or --exec '<command>'"
+  [[ $APP_TYPE == exec && -z $APP_EXEC ]] && die "--type exec needs --exec '<command>'"
+
+  if [[ -n $OPT_ENTRY ]]; then
+    APP_ENTRY=$OPT_ENTRY
+  elif [[ $APP_TYPE != exec ]] && [[ -z $APP_ENTRY || ! -e $rel/$APP_ENTRY ]]; then
+    case $APP_TYPE in
+      dotnet) APP_ENTRY=$(detect_dotnet_entry "$rel") ;;
+      node)   APP_ENTRY=$(detect_node_entry "$rel") ;;
+    esac
+  fi
+  if [[ $APP_TYPE != exec ]]; then
+    [[ -n $APP_ENTRY ]] || die "couldn't find the start file — pass --entry (e.g. MyApi.dll, MyApi, server.js)"
+    [[ -f $rel/$APP_ENTRY ]] || die "start file '$APP_ENTRY' is not in the package"
+  fi
+
+  [[ -n $OPT_PORT ]]    && APP_PORT=$OPT_PORT
+  [[ -n $OPT_DESC ]]    && APP_DESC=$OPT_DESC
+  [[ -n $OPT_RUNTIME ]] && APP_RUNTIME=$OPT_RUNTIME
+  [[ -n $OPT_HEALTH ]]  && APP_HEALTH=$OPT_HEALTH
+  APP_USER=${OPT_USER:-${APP_USER:-$name}}
+  APP_WORKDIR="$base/current"
+  APP_RELEASES=yes
+
+  if [[ $APP_TYPE == dotnet && $APP_ENTRY == *.dll ]]; then check_dotnet_frameworks "$rel" "$APP_ENTRY"; fi
+  if [[ $APP_TYPE == node && ! -d $rel/node_modules ]] && grep -q '"dependencies"' "$rel/package.json" 2>/dev/null; then
+    warn "package has dependencies but no node_modules/ — this server is offline, so bundle node_modules in the package"
+  fi
+  if [[ -n $(ls -A "$base/shared" 2>/dev/null) ]]; then
+    info "Copying files from $base/shared into the release"
+    cp -a "$base/shared/." "$rel/"
+  fi
+
+  ensure_user "$APP_USER" "$base/data"
+  if [[ $APP_TYPE == dotnet && $APP_ENTRY != *.dll ]]; then chmod +x "$rel/$APP_ENTRY"; fi
+  if [[ $APP_USER != root ]]; then chown -R "$APP_USER:" "$rel" "$base/data"; fi
+
+  save_conf "$name"
+  if ((${#OPT_ENVS[@]})); then env_set "$name" "${OPT_ENVS[@]}"; fi
+  write_unit "$name"
+
+  [[ -L $base/current ]] && prev=$(readlink -f "$base/current")
+  switch_current "$base" "$rel"
+  CLEANUP_DIR=""
+  systemctl enable --quiet "$(unit_of "$name")"
+
+  if [[ $OPT_NO_START == 1 ]]; then
+    ok "deployed $(basename "$rel") (not started — run: $PROG start $name)"
+  else
+    info "Starting $name"
+    if restart_and_check "$name"; then
+      ok "$name is running — release $(basename "$rel")${APP_PORT:+ on port $APP_PORT}"
+    else
+      show_fail_logs "$name"
+      if [[ -n $prev && -d $prev && $OPT_NO_ROLLBACK == 0 ]]; then
+        warn "new release failed — rolling back to $(basename "$prev")"
+        switch_current "$base" "$prev"
+        rel=$(mark_failed "$rel")
+        if restart_and_check "$name"; then ok "rolled back; $name is running $(basename "$prev") again"
+        else warn "previous release is not starting either"; fi
+        die "deploy failed (bad release kept at $rel to inspect)"
+      fi
+      die "deploy failed — $name is not running. See: $PROG logs $name"
+    fi
+  fi
+  prune_releases "$base" "$OPT_KEEP"
+}
+
+cmd_create() {
+  local name=${POS[0]:-} dir="" first
+  check_name "$name"
+  need_root
+  is_managed "$name" && die "'$name' already exists — use '$PROG config $name' or '$PROG deploy $name'"
+  if unit_exists "$name"; then die "a service called '$name' already exists"; fi
+  [[ -n $OPT_DIR || -n $OPT_EXEC ]] || die "usage: $PROG create <name> --dir <app folder> [--entry file] | --exec '<command>' [--dir folder]"
+  reset_conf
+  if [[ -n $OPT_DIR ]]; then
+    dir=$(readlink -f "$OPT_DIR"); [[ -d $dir ]] || die "folder not found: $OPT_DIR"
+  fi
+  mkdir -p "$APPS_ROOT/$name/data"
+
+  if [[ -n $OPT_EXEC ]]; then
+    APP_TYPE=exec; APP_EXEC=$OPT_EXEC
+    first=${APP_EXEC%% *}
+    if [[ $first != /* ]]; then
+      local p; p=$(PATH="$(dirname "$(node_bin 2>/dev/null || echo /x/x)"):$PATH" command -v "$first") \
+        || die "command '$first' not found — give the full path"
+      APP_EXEC="$p${APP_EXEC#"$first"}"
+    fi
+    APP_WORKDIR=${dir:-$APPS_ROOT/$name/data}
+  else
+    APP_WORKDIR=$dir
+    APP_TYPE=${OPT_TYPE:-$(detect_type "$dir")}
+    [[ -n $APP_TYPE ]] || die "can't tell the app type in $dir — pass --type dotnet|node or --exec"
+    APP_ENTRY=$OPT_ENTRY
+    if [[ -z $APP_ENTRY ]]; then
+      case $APP_TYPE in dotnet) APP_ENTRY=$(detect_dotnet_entry "$dir") ;; node) APP_ENTRY=$(detect_node_entry "$dir") ;; esac
+    fi
+    [[ -n $APP_ENTRY && -f $dir/$APP_ENTRY ]] || die "start file not found in $dir — pass --entry"
+    if [[ $APP_TYPE == dotnet && $APP_ENTRY == *.dll ]]; then check_dotnet_frameworks "$dir" "$APP_ENTRY"; fi
+  fi
+  APP_PORT=$OPT_PORT APP_DESC=$OPT_DESC APP_RUNTIME=$OPT_RUNTIME APP_HEALTH=$OPT_HEALTH
+  APP_USER=${OPT_USER:-$name}
+  APP_RELEASES=no
+
+  ensure_user "$APP_USER" "$APPS_ROOT/$name/data"
+  if [[ $APP_USER != root ]]; then chown -R "$APP_USER:" "$APPS_ROOT/$name/data"; fi
+  save_conf "$name"
+  if ((${#OPT_ENVS[@]})); then env_set "$name" "${OPT_ENVS[@]}"; fi
+  write_unit "$name"
+  systemctl enable --quiet "$(unit_of "$name")"
+  ok "service $(unit_of "$name") created (runs from $APP_WORKDIR as $APP_USER)"
+  [[ $OPT_NO_START == 1 ]] && return 0
+  if restart_and_check "$name"; then ok "$name is running"; else show_fail_logs "$name"; die "$name failed to start"; fi
+}
+
+cmd_config() {
+  local name=${POS[0]:-} changed=0
+  [[ -n $name ]] || die "usage: $PROG config <name> [--port N] [--user U] [--entry F] [--runtime V] [--exec CMD] [--desc S] [--health-url URL]"
+  load_conf "$name"
+  [[ -n $OPT_PORT ]]    && { APP_PORT=$OPT_PORT; changed=1; }
+  [[ -n $OPT_ENTRY ]]   && { APP_ENTRY=$OPT_ENTRY; changed=1; }
+  [[ -n $OPT_RUNTIME ]] && { APP_RUNTIME=$OPT_RUNTIME; changed=1; }
+  [[ -n $OPT_DESC ]]    && { APP_DESC=$OPT_DESC; changed=1; }
+  [[ -n $OPT_HEALTH ]]  && { APP_HEALTH=$OPT_HEALTH; changed=1; }
+  [[ -n $OPT_EXEC ]]    && { APP_TYPE=exec; APP_EXEC=$OPT_EXEC; changed=1; }
+  [[ -n $OPT_USER ]]    && { APP_USER=$OPT_USER; changed=1; }
+  if [[ $changed == 0 ]]; then
+    local v; for v in "${CONF_VARS[@]}"; do printf '  %-17s %s\n' "$v" "${!v:--}"; done
+    return 0
+  fi
+  need_root
+  if [[ -n $OPT_USER ]]; then
+    ensure_user "$APP_USER" "$APPS_ROOT/$name/data"
+    if [[ $APP_USER != root ]]; then
+      chown -R "$APP_USER:" "$APPS_ROOT/$name/data"
+      if [[ $APP_RELEASES == yes ]]; then chown -R "$APP_USER:" "$(readlink -f "$APPS_ROOT/$name/current")"; fi
+    fi
+  fi
+  save_conf "$name"
+  write_unit "$name"
+  ok "config saved"
+  if [[ $OPT_RESTART == 1 ]] || { [[ -t 0 ]] && confirm "Restart $name now?"; }; then
+    if restart_and_check "$name"; then ok "$name restarted"; else show_fail_logs "$name"; die "$name failed after restart"; fi
+  else
+    echo "  apply with: $PROG restart $name"
+  fi
+}
+
+cmd_env() {
+  local name=${POS[0]:-} sub=${POS[1]:-list}
+  [[ -n $name ]] || die "usage: $PROG env <name> [list|set KEY=VALUE...|unset KEY...|edit] [--restart]"
+  is_managed "$name" || die "'$name' is not managed by $PROG"
+  case $sub in
+    list|ls) echo "Environment for $name ($(env_of "$name")):"; env_list "$name"; return 0 ;;
+    set)     need_root; [[ ${#POS[@]} -gt 2 ]] || die "usage: $PROG env $name set KEY=VALUE ..."; env_set "$name" "${POS[@]:2}" ;;
+    unset|rm) need_root; [[ ${#POS[@]} -gt 2 ]] || die "usage: $PROG env $name unset KEY ..."; env_unset "$name" "${POS[@]:2}" ;;
+    edit)    need_root; touch "$(env_of "$name")"; chmod 600 "$(env_of "$name")"; "${EDITOR:-vi}" "$(env_of "$name")" ;;
+    *)       die "unknown env action '$sub' (list, set, unset, edit)" ;;
+  esac
+  if [[ $OPT_RESTART == 1 ]] || { [[ -t 0 ]] && confirm "Restart $name to apply?"; }; then
+    load_conf "$name"
+    if restart_and_check "$name"; then ok "$name restarted"; else show_fail_logs "$name"; die "$name failed after restart"; fi
+  else
+    echo "  apply with: $PROG restart $name"
+  fi
+}
+
+resolve_targets() {
+  TARGETS=()
+  [[ ${#POS[@]} -gt 0 ]] || die "usage: $PROG $1 <name>... | all"
+  if [[ ${POS[0]} == all ]]; then
+    mapfile -t TARGETS < <(managed_apps)
+    [[ ${#TARGETS[@]} -gt 0 ]] || die "no apps managed by $PROG yet"
+  else
+    local n; for n in "${POS[@]}"; do check_unit_arg "$n"; TARGETS+=("${n%.service}"); done
+  fi
+}
+
+cmd_svc() {
+  local act=$1 n rc=0
+  resolve_targets "$act"
+  need_root
+  for n in "${TARGETS[@]}"; do
+    if ! systemctl "$act" "$(unit_of "$n")"; then warn "$act $n failed"; rc=1; continue; fi
+    case $act in
+      start|restart)
+        APP_HEALTH=''; if is_managed "$n"; then load_conf "$n"; fi
+        if health_check "$n"; then ok "$n ${act}ed — running"; else show_fail_logs "$n" 20; warn "$n is not staying up"; rc=1; fi ;;
+      stop)    ok "$n stopped" ;;
+      enable)  ok "$n will start on boot" ;;
+      disable) ok "$n won't start on boot" ;;
+    esac
+  done
+  return $rc
+}
+
+cmd_rollback() {
+  local name=${POS[0]:-} to=${POS[1]:-} base cur target="" rels=() i
+  check_name "$name"; need_root
+  load_conf "$name"
+  [[ $APP_RELEASES == yes ]] || die "'$name' isn't release-based (made with 'create')"
+  base="$APPS_ROOT/$name"
+  cur=$(readlink -f "$base/current")
+  mapfile -t rels < <(list_releases "$base")
+  if [[ -n $to ]]; then
+    [[ -d $base/releases/$to ]] || die "no release '$to' — see: $PROG releases $name"
+    target="$base/releases/$to"
+  else
+    for ((i = ${#rels[@]} - 1; i > 0; i--)); do
+      if [[ ${rels[i]} == "$cur" ]]; then target=${rels[i - 1]}; break; fi
+    done
+    [[ -n $target ]] || die "no older release to roll back to"
+  fi
+  [[ $target != "$cur" ]] || die "$(basename "$target") is already live"
+  info "Rolling back $name: $(basename "$cur") → $(basename "$target")"
+  switch_current "$base" "$target"
+  if restart_and_check "$name"; then ok "$name is running $(basename "$target")"
+  else show_fail_logs "$name"; die "$name is not running after rollback"; fi
+}
+
+cmd_releases() {
+  local name=${POS[0]:-} base cur r mark
+  check_name "$name"; load_conf "$name"
+  base="$APPS_ROOT/$name"; cur=$(readlink -f "$base/current" 2>/dev/null || true)
+  echo "Releases of $name (newest last):"
+  while read -r r; do
+    [[ -n $r ]] || continue
+    mark="  "; [[ $r == "$cur" ]] && mark="${G}* ${N}"
+    printf '  %s%s  %s\n' "$mark" "$(basename "$r")" "${D}$(du -sh "$r" 2>/dev/null | cut -f1)${N}"
+  done < <(list_releases "$base")
+  for r in "$base"/releases/*.failed; do
+    [[ -d $r ]] && printf '  %s%s  (failed to start — kept to inspect)%s\n' "$R" "$(basename "$r")" "$N"
+  done
+  return 0
+}
+
+cmd_list() {
+  local apps=() n state boot rel col s
+  mapfile -t apps < <(managed_apps)
+  if [[ ${#apps[@]} -eq 0 ]]; then echo "No apps yet. Deploy one: $PROG deploy <name> <package>"; return 0; fi
+  printf "${BO}%-20s %-7s %-11s %-9s %-6s %s${N}\n" NAME TYPE STATE BOOT PORT "RELEASE / FOLDER"
+  for n in "${apps[@]}"; do
+    load_conf "$n"
+    state=$(systemctl is-active "$(unit_of "$n")" 2>/dev/null) || true
+    boot=$(systemctl is-enabled "$(unit_of "$n")" 2>/dev/null) || true
+    if [[ $APP_RELEASES == yes ]]; then rel=$(basename "$(readlink -f "$APPS_ROOT/$n/current" 2>/dev/null || echo -)"); else rel=$APP_WORKDIR; fi
+    case $state in active) col=$G ;; failed) col=$R ;; activating|deactivating|reloading) col=$Y ;; *) col=$D ;; esac
+    printf -v s '%-11s' "${state:-unknown}"
+    printf '%-20s %-7s %s%s%s %-9s %-6s %s\n' "$n" "$APP_TYPE" "$col" "$s" "$N" "${boot:--}" "${APP_PORT:--}" "$rel"
+  done
+}
+
+cmd_status() {
+  local name=${POS[0]:-}
+  [[ -n $name ]] || { cmd_list; return 0; }
+  check_unit_arg "$name"; name=${name%.service}
+  if is_managed "$name"; then
+    load_conf "$name"
+    printf '%s%s%s\n' "$BO" "$name" "$N"
+    printf '  %-10s %s\n' Type "$APP_TYPE" User "$APP_USER" Port "${APP_PORT:--}"
+    if [[ $APP_TYPE == exec ]]; then printf '  %-10s %s\n' Command "$APP_EXEC"; else printf '  %-10s %s\n' Entry "$APP_ENTRY"; fi
+    if [[ $APP_RELEASES == yes ]]; then printf '  %-10s %s\n' Release "$(basename "$(readlink -f "$APPS_ROOT/$name/current" 2>/dev/null || echo -)")"; fi
+    printf '  %-10s %s\n' Folder "$APP_WORKDIR" Data "$APPS_ROOT/$name/data" Env "$(env_of "$name")"
+    if [[ $APP_TYPE == node ]]; then printf '  %-10s %s\n' Node "$(node_bin "$APP_RUNTIME" 2>/dev/null || echo 'NOT FOUND')"; fi
+    if [[ $APP_TYPE == dotnet && $APP_ENTRY == *.dll ]]; then printf '  %-10s %s\n' Dotnet "$(dotnet_bin 2>/dev/null || echo 'NOT FOUND')"; fi
+    [[ -n $APP_HEALTH ]] && printf '  %-10s %s\n' Health "$APP_HEALTH"
+    echo
+  fi
+  systemctl status --no-pager -l -n 20 "$(unit_of "$name")" || true
+}
+
+cmd_logs() {
+  local name=${POS[0]:-} unit args=() filter=""
+  [[ -n $name ]] || die "usage: $PROG logs <name> [-f] [-n 200] [--since '1 hour ago'] [--today] [--errors] [--grep TEXT] [--files]"
+  check_unit_arg "$name"; name=${name%.service}; unit=$(unit_of "$name")
+
+  if [[ $OPT_ERRORS == 1 ]]; then filter='error|exception|fail|crit|fatal|unhandled|panic'; fi
+  if [[ -n $OPT_GREP ]]; then filter=${filter:+$filter|}$OPT_GREP; fi
+
+  if [[ $OPT_FILES == 1 ]]; then
+    load_conf "$name"
+    local f
+    f=$(find "$APP_WORKDIR/logs" "$APP_WORKDIR/Logs" "$APPS_ROOT/$name/data" -maxdepth 2 -type f \( -name '*.log' -o -name '*.txt' -o -name '*.json' \) \
+          -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-) || true
+    [[ -n $f ]] || die "no log files found under $APP_WORKDIR/logs or $APPS_ROOT/$name/data"
+    echo "${D}── $f ──${N}"
+    if [[ $OPT_FOLLOW == 1 ]]; then tail -n "$OPT_LINES" -F "$f"; else tail -n "$OPT_LINES" "$f"; fi
+    return 0
+  fi
+
+  [[ $EUID -eq 0 ]] || groups | grep -qwE 'adm|systemd-journal|wheel' || warn "you may not see app logs without sudo"
+  args=(-u "$unit" -o short-iso)
+  [[ -n $OPT_SINCE ]] && args+=(--since "$OPT_SINCE")
+  [[ -n $OPT_UNTIL ]] && args+=(--until "$OPT_UNTIL")
+
+  if [[ -n $filter ]]; then
+    if [[ $OPT_FOLLOW == 1 ]]; then
+      journalctl "${args[@]}" -f -n 0 | grep --line-buffered -Ei -- "$filter" || true
+    else
+      [[ -n $OPT_SINCE ]] || args+=(-n 5000)
+      journalctl "${args[@]}" --no-pager | grep -Ei -- "$filter" | tail -n "$OPT_LINES" || true
+    fi
+  elif [[ $OPT_FOLLOW == 1 ]]; then
+    journalctl "${args[@]}" -n "$OPT_LINES" -f
+  else
+    journalctl "${args[@]}" -n "$OPT_LINES" --no-pager
+  fi
+}
+
+cmd_remove() {
+  local name=${POS[0]:-} unitf
+  [[ -n $name ]] || die "usage: $PROG remove <name> [--purge] [--yes]"
+  check_unit_arg "$name"; name=${name%.service}
+  need_root
+  unitf="$UNIT_DIR/$(unit_of "$name")"
+  if is_managed "$name"; then
+    load_conf "$name"
+    if [[ $OPT_PURGE == 1 ]]; then
+      confirm "Remove service '$name' AND delete $APPS_ROOT/$name (all releases + data) and its env vars?" || { echo "cancelled"; return 0; }
+    else
+      confirm "Remove service '$name'? (files in $APPS_ROOT/$name are kept)" || { echo "cancelled"; return 0; }
+    fi
+  else
+    [[ -f $unitf ]] || die "'$name' is not managed by $PROG and $unitf doesn't exist"
+    warn "'$name' was not created by $PROG"
+    confirm "Stop it and delete $unitf anyway?" || { echo "cancelled"; return 0; }
+  fi
+  systemctl disable --now "$(unit_of "$name")" 2>/dev/null || true
+  rm -f -- "$unitf"
+  systemctl daemon-reload
+  systemctl reset-failed "$(unit_of "$name")" 2>/dev/null || true
+  if is_managed "$name"; then
+    rm -f -- "$(conf_of "$name")"
+    if [[ $OPT_PURGE == 1 ]]; then
+      rm -rf -- "${APPS_ROOT:?}/$name"
+      rm -f -- "$(env_of "$name")"
+      if [[ $APP_USER_CREATED == yes && $APP_USER != root ]]; then userdel "$APP_USER" 2>/dev/null && ok "removed user $APP_USER" || true; fi
+      ok "$name removed and purged"
+    else
+      ok "$name removed (kept: $APPS_ROOT/$name, $(env_of "$name"))"
+    fi
+  else
+    ok "$name removed"
+  fi
+}
+
+# ───────────────────────────── runtime management ─────────────────────────────
+sys_arch() {
+  case $(uname -m) in x86_64|amd64) echo x64 ;; aarch64|arm64) echo arm64 ;; armv7l|armv7*) echo armv7l ;; *) uname -m ;; esac
+}
+
+check_arch() {
+  local f=$1 a; a=$(sys_arch)
+  if [[ $f =~ linux-(musl-)?(x64|arm64|arm|armv7l)[.-] ]]; then
+    local fa=${BASH_REMATCH[2]}
+    [[ $fa == arm && $a == armv7l ]] && fa=armv7l
+    if [[ $fa != "$a" ]]; then
+      [[ $OPT_FORCE == 1 ]] || die "$f is for $fa but this server is $a (use --force to install anyway)"
+      warn "architecture mismatch ($fa vs $a)"
+    fi
+    if [[ -n ${BASH_REMATCH[1]} ]] && ! ldd --version 2>&1 | grep -qi musl; then
+      warn "this is a musl (Alpine) build but the server looks glibc-based — you probably want the non-musl file"
+    fi
+  fi
+  return 0
+}
+
+runtime_kind() {
+  local b; b=$(basename "$1")
+  if [[ -n $OPT_KIND ]]; then echo "$OPT_KIND"; return 0; fi
+  case $b in
+    dotnet-*|aspnetcore-*|windowsdesktop-*) echo dotnet ;;
+    node-v*) echo node ;;
+    *) die "can't tell what '$b' is — expected dotnet-runtime-*, aspnetcore-runtime-*, dotnet-sdk-* or node-v*-linux-* (or pass --kind dotnet|node)" ;;
+  esac
+}
+
+install_dotnet() {
+  local f=$1
+  [[ ${f,,} == *.tar.gz || ${f,,} == *.tgz ]] || die ".NET runtime must be the Linux .tar.gz (binaries) package"
+  mkdir -p "$DOTNET_HOME" "$BIN_DIR"
+  info "Installing .NET from $(basename "$f") into $DOTNET_HOME"
+  tar -xzf "$f" -C "$DOTNET_HOME"
+  ln -sfn "$DOTNET_HOME/dotnet" "$BIN_DIR/dotnet"
+  if [[ -d /etc/profile.d ]]; then
+    printf 'export DOTNET_ROOT=%s\nexport DOTNET_CLI_TELEMETRY_OPTOUT=1\n' "$DOTNET_HOME" >/etc/profile.d/runix-dotnet.sh
+  fi
+  "$DOTNET_HOME/dotnet" --list-runtimes 2>/dev/null | sed 's/^/  /' || warn "dotnet installed but won't run — check: $PROG runtime check"
+  ok ".NET installed (command: dotnet)"
+  dotnet_deps_check
+}
+
+dotnet_deps_check() {
+  local libs lc; lc=$(command -v ldconfig || echo /sbin/ldconfig)
+  libs=$("$lc" -p 2>/dev/null || true)
+  if ! grep -q 'libicu' <<<"$libs"; then
+    warn "libicu not found. Install it from an offline package (libicu*.deb/.rpm), or run apps in invariant mode:"
+    warn "   $PROG env <app> set DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1"
+  fi
+  grep -q 'libssl\.so' <<<"$libs" || warn "libssl not found — HTTPS calls from .NET will fail"
+  if [[ -x $DOTNET_HOME/dotnet ]] && command -v ldd >/dev/null; then
+    local miss; miss=$(ldd "$DOTNET_HOME/dotnet" 2>/dev/null | grep 'not found' || true)
+    [[ -z $miss ]] || warn "missing libraries for dotnet:"$'\n'"$miss"
+  fi
+  return 0
+}
+
+install_node() {
+  local f=$1 ver tmp inner
+  ver=$(basename "$f" | sed -n 's/^node-\(v[0-9][0-9.]*\)-linux-.*/\1/p')
+  [[ -n $ver ]] || die "can't read the version from the file name (expected node-vX.Y.Z-linux-ARCH.tar.xz)"
+  mkdir -p "$NODE_HOME" "$BIN_DIR"
+  info "Installing Node.js $ver into $NODE_HOME/$ver"
+  tmp=$(mktemp -d "$NODE_HOME/.install.XXXXXX")
+  CLEANUP_DIR=$tmp
+  case ${f,,} in
+    *.tar.xz) command -v xz >/dev/null || die "'xz' is not installed — use the node-*.tar.gz file instead"; tar -xJf "$f" -C "$tmp" ;;
+    *.tar.gz|*.tgz) tar -xzf "$f" -C "$tmp" ;;
+    *) die "use the Linux binary tarball (node-vX.Y.Z-linux-x64.tar.xz or .tar.gz)" ;;
+  esac
+  inner=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n1)
+  [[ -x $inner/bin/node ]] || die "archive doesn't look like a Node.js binary build"
+  rm -rf -- "${NODE_HOME:?}/$ver"
+  mv "$inner" "$NODE_HOME/$ver"
+  rm -rf -- "$tmp"; CLEANUP_DIR=""
+  "$NODE_HOME/$ver/bin/node" --version >/dev/null 2>&1 || warn "node $ver installed but won't run on this system (glibc too old?)"
+  if [[ ! -e $NODE_HOME/current || $OPT_DEFAULT == 1 ]]; then
+    node_use "$ver"
+  else
+    ok "installed $ver (default is still $(basename "$(readlink -f "$NODE_HOME/current")") — switch with: $PROG runtime use node $ver, or pin an app: --runtime ${ver#v})"
+  fi
+}
+
+node_use() {
+  local d b
+  d=$(node_dir_for "$1") || die "node $1 isn't installed — see: $PROG runtime list"
+  ln -sfn "$(basename "$d")" "$NODE_HOME/current"
+  for b in node npm npx corepack; do
+    [[ -e $NODE_HOME/current/bin/$b ]] && ln -sfn "$NODE_HOME/current/bin/$b" "$BIN_DIR/$b"
+  done
+  ok "default Node.js is now $(basename "$d") (apps without --runtime use it after restart)"
+}
+
+cmd_runtime() {
+  local sub=${POS[0]:-list} kind f d cur
+  case $sub in
+    install|add)
+      need_root
+      [[ ${#POS[@]} -ge 2 ]] || die "usage: $PROG runtime install <file.tar.gz|.tar.xz>... [--default]"
+      for f in "${POS[@]:1}"; do
+        [[ -f $f ]] || die "file not found: $f"
+        f=$(readlink -f "$f")
+        check_arch "$(basename "$f")"
+        kind=$(runtime_kind "$f")
+        case $kind in dotnet) install_dotnet "$f" ;; node) install_node "$f" ;; *) die "--kind must be dotnet or node" ;; esac
+      done ;;
+    list|ls)
+      echo "${BO}.NET${N}  ($DOTNET_HOME)"
+      if d=$(dotnet_bin 2>/dev/null); then
+        echo "  binary: $d"
+        "$d" --list-runtimes 2>/dev/null | sed 's/^/  /' || echo "  (dotnet does not run — try: $PROG runtime check)"
+        "$d" --list-sdks 2>/dev/null | sed 's/^/  SDK /' || true
+      else echo "  (not installed)"; fi
+      echo; echo "${BO}Node.js${N}  ($NODE_HOME)"
+      cur=$(readlink -f "$NODE_HOME/current" 2>/dev/null || true)
+      local found=0
+      for d in "$NODE_HOME"/v*; do
+        [[ -d $d ]] || continue; found=1
+        if [[ $d == "$cur" ]]; then echo "  ${G}* $(basename "$d")${N}  (default)"; else echo "    $(basename "$d")"; fi
+      done
+      if [[ $found == 0 ]]; then
+        if command -v node >/dev/null; then echo "  system node: $(command -v node) $(node --version 2>/dev/null)"; else echo "  (not installed)"; fi
+      fi ;;
+    use)
+      need_root
+      [[ ${POS[1]:-} == node && -n ${POS[2]:-} ]] || die "usage: $PROG runtime use node <version>   (.NET picks the right version itself)"
+      node_use "${POS[2]}" ;;
+    remove|rm)
+      need_root
+      kind=${POS[1]:-}; local ver=${POS[2]:-}
+      [[ -n $kind && -n $ver ]] || die "usage: $PROG runtime remove node <version> | dotnet <version>"
+      if [[ $kind == node ]]; then
+        d=$(node_dir_for "$ver") || die "node $ver isn't installed"
+        [[ $d != "$(readlink -f "$NODE_HOME/current" 2>/dev/null)" ]] || die "$(basename "$d") is the default — switch first: $PROG runtime use node <other>"
+        local n users=()
+        for n in $(managed_apps); do load_conf "$n"; [[ $APP_TYPE == node && -n $APP_RUNTIME && $(node_dir_for "$APP_RUNTIME" 2>/dev/null) == "$d" ]] && users+=("$n"); done
+        [[ ${#users[@]} -eq 0 ]] || die "still used by: ${users[*]}"
+        confirm "Delete $d?" || return 0
+        rm -rf -- "$d"; ok "removed $(basename "$d")"
+      elif [[ $kind == dotnet ]]; then
+        local hits=()
+        mapfile -t hits < <(find "$DOTNET_HOME/shared" "$DOTNET_HOME/sdk" -mindepth 1 -maxdepth 2 -type d -name "$ver" 2>/dev/null)
+        [[ ${#hits[@]} -gt 0 ]] || die "no .NET $ver found under $DOTNET_HOME"
+        printf '  %s\n' "${hits[@]}"
+        confirm "Delete these?" || return 0
+        rm -rf -- "${hits[@]}"; ok "removed .NET $ver"
+      else die "kind must be node or dotnet"; fi ;;
+    check)
+      dotnet_bin >/dev/null 2>&1 && dotnet_deps_check
+      if d=$(node_bin 2>/dev/null); then "$d" --version >/dev/null 2>&1 && ok "node runs ($("$d" --version))" || warn "node at $d doesn't run"; fi
+      return 0 ;;
+    *) die "unknown runtime action '$sub' (install, list, use, remove, check)" ;;
+  esac
+}
+
+cmd_doctor() {
+  local c
+  echo "${BO}$PROG $VERSION${N}"
+  for c in systemctl journalctl tar useradd curl unzip python3 xz; do
+    if command -v "$c" >/dev/null; then ok "$c"; else warn "$c not found"; fi
+  done
+  if [[ -d /run/systemd/system ]]; then ok "systemd is running"; else warn "systemd doesn't seem to be PID 1 here (container?)"; fi
+  [[ $EUID -eq 0 ]] || warn "not root — most commands need sudo"
+  echo "  apps:     $APPS_ROOT"
+  echo "  config:   $APPS_CONF"
+  echo "  runtimes: $RUNTIME_ROOT"
+  echo
+  POS=(list); cmd_runtime
+}
+
+cmd_self_install() {
+  need_root
+  install -m 755 "$(readlink -f "$0")" "$BIN_DIR/runix"
+  ok "installed to $BIN_DIR/runix"
+}
+
+# ───────────────────────────── interactive menu ─────────────────────────────
+ask() { local __v=$1 __a; read -r -p "  $2: " __a || return 1; printf -v "$__v" '%s' "$__a"; }
+
+pick_app() {
+  local apps=() i a
+  mapfile -t apps < <(managed_apps)
+  if [[ ${#apps[@]} -gt 0 ]]; then
+    for i in "${!apps[@]}"; do printf '   %d) %s\n' $((i + 1)) "${apps[i]}"; done
+  fi
+  read -r -p "  App (number or name): " a || return 1
+  if [[ $a =~ ^[0-9]+$ && $a -ge 1 && $a -le ${#apps[@]} ]]; then a=${apps[a - 1]}; fi
+  printf -v "$1" '%s' "$a"
+}
+
+run() { ( main "$@" ) || true; }
+
+menu() {
+  trap 'echo' INT
+  local c name src port f
+  while true; do
+    echo; printf '%s%s %s%s\n' "$BO" "$PROG" "$VERSION" "$N"
+    run list
+    cat <<EOF
+
+  1) Deploy / update app     6) Status
+  2) Create service          7) Logs (live, Ctrl+C to stop)
+  3) Start                   8) Logs (errors only)
+  4) Stop                    9) Rollback
+  5) Restart                10) Remove service
+ 11) Runtimes: list         12) Runtimes: install from file
+  0) Quit
+EOF
+    read -r -p "Choose: " c || return 0
+    case $c in
+      1) ask name "App name" && ask src "Package (folder / .zip / .tar.gz)" && ask port "Port (blank = keep/none)" \
+           && run deploy "$name" "$src" ${port:+--port "$port"} ;;
+      2) ask name "Service name" && ask src "App folder" && run create "$name" --dir "$src" ;;
+      3) pick_app name && run start "$name" ;;
+      4) pick_app name && run stop "$name" ;;
+      5) pick_app name && run restart "$name" ;;
+      6) pick_app name && run status "$name" ;;
+      7) pick_app name && run logs "$name" -f -n 50 ;;
+      8) pick_app name && run logs "$name" --errors -n 50 ;;
+      9) pick_app name && run rollback "$name" ;;
+      10) pick_app name && run remove "$name" ;;
+      11) run runtime list ;;
+      12) ask f "Runtime file (dotnet-*.tar.gz / node-v*.tar.xz)" && run runtime install "$f" ;;
+      0|q|quit|exit) return 0 ;;
+      *) echo "?" ;;
+    esac
+  done
+}
+
+# ───────────────────────────── help & main ─────────────────────────────
+usage() {
+  cat <<EOF
+${BO}$PROG $VERSION${N} — deploy & manage .NET / Node.js apps as systemd services (works offline)
+
+${BO}Apps${N}
+  deploy  <name> <folder|.zip|.tar.gz>   Install or update an app (new release, restart, auto-rollback on failure)
+      --port N          sets ASPNETCORE_URLS (dotnet) / PORT (node)
+      --env KEY=VALUE   environment variable (repeatable)
+      --type dotnet|node|exec   --entry FILE   --exec 'CMD'   (normally auto-detected)
+      --runtime 20      pin a Node.js version     --user USER   run as (default: user named like the app)
+      --health-url URL  must answer 2xx after start     --wait N   seconds to watch startup (default 5)
+      --keep N          releases to keep (default $KEEP_RELEASES)   --no-start   --no-rollback
+  create  <name> --dir FOLDER [--entry F] | --exec 'CMD'   Service for an app that's already on disk
+  start | stop | restart | enable | disable  <name>... | all
+  status  [name]                         Details + systemd status (no name = list)
+  list                                   All managed apps
+  logs    <name> [-f] [-n 200] [--since '1 hour ago'] [--today] [--errors] [--grep TEXT] [--files]
+  env     <name> [list | set K=V... | unset K... | edit] [--show] [--restart]
+  config  <name> [--port N] [--user U] [--entry F] [--runtime V] [--exec CMD] [--health-url URL] [--restart]
+  releases <name>                        List kept releases
+  rollback <name> [release]              Go back to the previous (or given) release
+  remove  <name> [--purge] [--yes]       Delete service (--purge also deletes files, env, user)
+
+${BO}Runtimes${N}  (bring the files on a USB stick / scp — nothing is downloaded)
+  runtime install <file>...  [--default]   dotnet-runtime-*, aspnetcore-runtime-*, dotnet-sdk-*.tar.gz, node-v*-linux-*.tar.xz
+  runtime list | check
+  runtime use node <version>
+  runtime remove node <version> | dotnet <version>
+
+${BO}Other${N}
+  doctor          Check this server     self-install   Copy to $BIN_DIR/runix
+  (no arguments)  Interactive menu
+
+Layout: $APPS_ROOT/<app>/{releases,current,shared,data}   config: $APPS_CONF   runtimes: $RUNTIME_ROOT
+Files in <app>/shared/ (e.g. appsettings.Production.json, .env) are copied into every new release.
+EOF
+}
+
+main() {
+  local cmd=${1:-}
+  [[ $# -gt 0 ]] && shift
+  if [[ -z $cmd ]]; then
+    if [[ -t 0 && -t 1 ]]; then menu; else usage; fi
+    return 0
+  fi
+  parse_args "$@"
+  case $cmd in
+    deploy|update)   cmd_deploy ;;
+    create)          cmd_create ;;
+    start|stop|restart|enable|disable) cmd_svc "$cmd" ;;
+    status)          cmd_status ;;
+    list|ls|ps)      cmd_list ;;
+    logs|log)        cmd_logs ;;
+    env)             cmd_env ;;
+    config)          cmd_config ;;
+    releases)        cmd_releases ;;
+    rollback)        cmd_rollback ;;
+    remove|rm|delete) cmd_remove ;;
+    runtime|rt)      cmd_runtime ;;
+    doctor)          cmd_doctor ;;
+    self-install)    cmd_self_install ;;
+    version|--version|-V) echo "$PROG $VERSION" ;;
+    help|-h|--help)  usage ;;
+    *) die "unknown command '$cmd' (see: $PROG help)" ;;
+  esac
+}
+
+main "$@"
