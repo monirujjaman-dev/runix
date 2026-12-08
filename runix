@@ -192,6 +192,7 @@ parse_args() {
   OPT_DEFAULT=0 OPT_SHOW=0 OPT_RESTART=0 OPT_KIND=''
   OPT_BIND='' OPT_MEMORY='' OPT_CPU='' OPT_WRITABLE='' OPT_HARDEN='' OPT_DOMAIN='' OPT_PATH=''
   OPT_SSL_CERT='' OPT_SSL_KEY='' OPT_MAX_BODY='' OPT_OFF=0 OPT_JOURNAL_MAX=''
+  OPT_ROLLBACK=0 OPT_NO_REFRESH=0 OPT_KEEP_RUNTIMES=0
   ASSUME_YES=${ASSUME_YES:-0}
   need() { [[ $# -ge 2 ]] || die "option $1 needs a value"; }
   while (($#)); do
@@ -229,6 +230,9 @@ parse_args() {
       --max-body)    need "$@"; OPT_MAX_BODY=$2; shift ;;
       --journal-max) need "$@"; OPT_JOURNAL_MAX=${2^^}; shift ;;
       --off)         OPT_OFF=1 ;;
+      --rollback)    OPT_ROLLBACK=1 ;;
+      --no-refresh)  OPT_NO_REFRESH=1 ;;
+      --keep-runtimes) OPT_KEEP_RUNTIMES=1 ;;
       --today)       OPT_SINCE=today ;;
       -f|--follow)   OPT_FOLLOW=1 ;;
       -e|--errors)   OPT_ERRORS=1 ;;
@@ -522,9 +526,9 @@ ${limits}${harden}
 WantedBy=multi-user.target
 EOF
   if [[ -f $unit ]] && cmp -s "$unit.tmp" "$unit"; then
-    rm -f "$unit.tmp"
+    rm -f "$unit.tmp"; UNIT_CHANGED=0
   else
-    mv "$unit.tmp" "$unit"
+    mv "$unit.tmp" "$unit"; UNIT_CHANGED=1
     systemctl daemon-reload
   fi
 }
@@ -737,6 +741,8 @@ nginx_apply() {
     printf '# Managed by %s\nmap $http_upgrade $runix_connection_upgrade {\n    default upgrade;\n    ""      close;\n}\n' "$PROG" \
       >"$NGINX_DIR/runix-00-common.conf"
   fi
+  if [[ -n $content && -f $f && $(cat "$f") == "$content" ]]; then return 0; fi
+  if [[ -z $content && ! -f $f ]]; then return 0; fi
   [[ -f $f ]] && cp -p "$f" "$f.bak"
   if [[ -z $content ]]; then rm -f -- "$f"; else printf '%s\n' "$content" >"$f"; fi
   if ! out=$(nginx -t 2>&1); then
@@ -1593,8 +1599,204 @@ cmd_doctor() {
 
 cmd_self_install() {
   need_root
-  install -m 755 "$(readlink -f "$0")" "$BIN_DIR/runix"
-  ok "installed to $BIN_DIR/runix"
+  local me; me=$(readlink -f "$0")
+  if [[ $me == "$(readlink -f "$BIN_DIR/runix" 2>/dev/null)" ]]; then ok "runix $VERSION is already installed at $BIN_DIR/runix"; return 0; fi
+  if [[ -f $BIN_DIR/runix ]]; then POS=("$me"); cmd_update; return; fi
+  mkdir -p "$BIN_DIR"
+  install -m 755 "$me" "$BIN_DIR/runix"
+  log_history - self-install ok "version=$VERSION"
+  ok "runix $VERSION installed to $BIN_DIR/runix"
+}
+
+# ───────────────────────────── self management: update / uninstall ─────────────────────────────
+SELF_BACKUP_DIR="$CONF_DIR/backup"
+
+# Where runix is installed (the copy 'update' replaces and 'uninstall' removes).
+self_path() {
+  if [[ -f $BIN_DIR/runix ]]; then echo "$BIN_DIR/runix"; else readlink -f "$0"; fi
+}
+
+script_version() { sed -n 's/^VERSION="\([^"]*\)".*/\1/p' "$1" | head -n1; }
+
+# version_gt A B  → true when A is newer than B
+version_gt() { [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1) == "$1" ]]; }
+
+# Find the runix script in a file / folder / .zip / .tar.gz (e.g. GitHub "Download ZIP").
+find_new_script() {
+  local src=$1 tmp f
+  if [[ -d $src ]]; then
+    f=$(find "$src" -maxdepth 3 -type f -name runix | head -n1)
+  else
+    case ${src,,} in
+      *.zip|*.tar|*.tar.*|*.tgz)
+        tmp=$(mktemp -d); CLEANUP_DIR=$tmp
+        extract_to "$src" "$tmp/x"
+        f=$(find "$tmp/x" -maxdepth 3 -type f -name runix | head -n1) ;;
+      *) f=$src ;;
+    esac
+  fi
+  [[ -n $f && -f $f ]] || die "no 'runix' script found in $src"
+  echo "$f"
+}
+
+check_script() {
+  local f=$1
+  head -n1 "$f" | grep -q '^#!.*bash' || die "$f is not a bash script"
+  grep -q '^# runix — ' "$f" && grep -q '^VERSION="' "$f" || die "$f doesn't look like runix"
+  bash -n "$f" 2>/dev/null || die "$f has syntax errors — the file may be damaged (copy it again)"
+}
+
+# Install a script file over the current runix, keeping a backup of the current one.
+install_self() {
+  local new=$1 target cur bak
+  target=$(self_path); cur=$(script_version "$target" 2>/dev/null || true)
+  mkdir -p "$SELF_BACKUP_DIR" "$(dirname "$target")"
+  if [[ -f $target ]]; then
+    bak="$SELF_BACKUP_DIR/runix-${cur:-unknown}-$(date +%Y%m%d%H%M%S)"
+    cp -p "$target" "$bak"
+    # keep the 3 newest backups
+    find "$SELF_BACKUP_DIR" -maxdepth 1 -name 'runix-*' -printf '%T@ %p\n' | sort -rn | tail -n +4 | cut -d' ' -f2- | xargs -r rm -f --
+  fi
+  cp "$new" "$target.new"
+  chmod 755 "$target.new"
+  mv -f "$target.new" "$target"
+  "$target" version >/dev/null 2>&1 || { [[ -n ${bak:-} ]] && cp -p "$bak" "$target"; die "the new runix doesn't run — kept the old one"; }
+}
+
+cmd_update() {
+  local src=${POS[0]:-} new target cur nv
+  need_root
+  take_lock self
+  target=$(self_path); cur=$(script_version "$target" 2>/dev/null || echo "$VERSION")
+
+  if [[ $src == --rollback || $OPT_ROLLBACK == 1 ]]; then
+    local last; last=$(find "$SELF_BACKUP_DIR" -maxdepth 1 -name 'runix-*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-)
+    [[ -n $last ]] || die "no backup found in $SELF_BACKUP_DIR"
+    nv=$(script_version "$last")
+    confirm "Go back from runix $cur to $nv?" || { echo "cancelled"; return 0; }
+    cp -p "$last" "$last.restore"; install_self "$last.restore"; rm -f -- "$last.restore" "$last"
+    log_history - self-update ok "rollback from=$cur to=$nv"
+    ok "runix is back to $nv"
+    return 0
+  fi
+
+  [[ -n $src ]] || die "usage: $PROG update <new runix file | repo folder | runix-main.zip> [--force] [--no-refresh]   |   $PROG update --rollback"
+  [[ -e $src ]] || die "not found: $src"
+  new=$(find_new_script "$(readlink -f "$src")")
+  check_script "$new"
+  nv=$(script_version "$new")
+  if [[ $nv == "$cur" ]] && cmp -s "$new" "$target"; then ok "runix $cur is already installed — nothing to do"; return 0; fi
+  if ! version_gt "$nv" "$cur" && [[ $nv != "$cur" ]]; then
+    [[ $OPT_FORCE == 1 ]] || die "$src is runix $nv, older than the installed $cur — pass --force to downgrade"
+    warn "downgrading $cur → $nv"
+  fi
+  hist_begin - self-update "from=$cur to=$nv"
+  info "Updating runix $cur → $nv ($target)"
+  install_self "$new"
+  hist_done ok
+  ok "runix $nv installed (old version saved in $SELF_BACKUP_DIR — undo with: $PROG update --rollback)"
+
+  if [[ $OPT_NO_REFRESH == 0 && -n $(managed_apps) ]]; then
+    info "Regenerating service and nginx files with the new version"
+    "$target" refresh || warn "refresh had problems — run '$PROG refresh' to see them"
+  fi
+}
+
+# Rewrite every app's systemd unit (and nginx sites) from its saved config. Doesn't restart unless --restart.
+cmd_refresh() {
+  local n changed=() domains=" " d
+  need_root
+  for n in $(managed_apps); do
+    load_conf "$n"
+    if [[ -n $APP_DOMAIN && $domains != *" $APP_DOMAIN "* ]]; then domains+="$APP_DOMAIN "; fi
+    [[ $APP_TYPE == static ]] && continue
+    UNIT_CHANGED=0
+    ( take_lock "$n"; write_unit "$n"; [[ $UNIT_CHANGED == 1 ]] ) && changed+=("$n")
+  done
+  if command -v nginx >/dev/null; then
+    for d in $domains; do nginx_apply "$d"; done
+  fi
+  if [[ ${#changed[@]} -eq 0 ]]; then ok "all service files are up to date"; return 0; fi
+  ok "updated service files: ${changed[*]}"
+  if [[ $OPT_RESTART == 1 ]]; then
+    for n in "${changed[@]}"; do
+      load_conf "$n"
+      if restart_and_check "$n"; then ok "$n restarted"; else show_fail_logs "$n" 20; warn "$n is not running after restart"; fi
+    done
+  else
+    echo "  they apply at the next restart — when convenient: $PROG restart ${changed[*]}"
+  fi
+  log_history - refresh ok "changed=${changed[*]// /,}"
+}
+
+cmd_uninstall() {
+  local target apps=() n f links=() l
+  need_root
+  target=$(self_path)
+  mapfile -t apps < <(managed_apps)
+
+  if [[ $OPT_PURGE == 0 ]]; then
+    echo "${BO}This removes the runix command only.${N} Everything it set up keeps working:"
+    echo "  - ${#apps[@]} app(s) keep running as systemd services${apps[*]:+: ${apps[*]}}"
+    echo "  - configs ($CONF_DIR), runtimes ($RUNTIME_ROOT), nginx sites, history ($LOG_DIR) stay"
+    echo "  To remove everything instead: $PROG uninstall --purge"
+    confirm "Remove $target?" || { echo "cancelled"; return 0; }
+    log_history - uninstall ok "keep-everything"
+    rm -f -- "$target" "$BIN_DIR/runix"
+    ok "runix removed. Reinstall any time with: sudo ./runix self-install"
+    return 0
+  fi
+
+  # --purge: show exactly what will go, then ask for a typed confirmation
+  for l in "$BIN_DIR"/*; do
+    [[ -L $l && $(readlink "$l") == "$RUNTIME_ROOT"/* ]] && links+=("$l")
+  done
+  echo "${R}${BO}runix uninstall --purge removes ALL of this:${N}"
+  for n in "${apps[@]}"; do
+    load_conf "$n"
+    printf '  app %-16s %s%s\n' "$n" "$( [[ $APP_TYPE == static ]] && echo "static site" || echo "service $(unit_of "$n") + user $APP_USER")" \
+      ", files in $APPS_ROOT/$n (releases + data)${APP_DOMAIN:+, nginx site $APP_DOMAIN}"
+  done
+  [[ ${#apps[@]} -gt 0 ]] || echo "  (no apps)"
+  if [[ $OPT_KEEP_RUNTIMES == 0 ]]; then
+    echo "  runtimes:  $DOTNET_HOME, $NODE_HOME${links[*]:+ and links ${links[*]}}"
+  else
+    echo "  runtimes:  ${G}kept${N} ($RUNTIME_ROOT)"
+  fi
+  echo "  config:    $CONF_DIR (env vars, backups)"
+  echo "  logs:      $LOG_DIR (history), $JOURNALD_DIR/runix.conf (journal cap)"
+  echo "  nginx:     $NGINX_DIR/runix-*.conf"
+  echo "  command:   $target"
+  echo "  ${D}Not touched: nginx itself, databases, the systemd journal, files you created outside these paths.${N}"
+  if [[ $ASSUME_YES != 1 ]]; then
+    [[ -t 0 ]] || die "confirmation needed; re-run with --yes"
+    local a; read -r -p "Type 'purge' to delete all of the above: " a
+    [[ $a == purge ]] || { echo "cancelled"; return 0; }
+  fi
+
+  for n in "${apps[@]}"; do
+    ( POS=("$n"); OPT_PURGE=1; ASSUME_YES=1; cmd_remove ) || warn "could not fully remove $n"
+  done
+  rm -f -- "$NGINX_DIR"/runix-*.conf "$NGINX_DIR"/runix-*.conf.bak
+  if command -v nginx >/dev/null && [[ $(systemctl is-active nginx 2>/dev/null) == active ]]; then
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx || warn "nginx config test failed after removing runix sites — check: nginx -t"
+  fi
+  if [[ $OPT_KEEP_RUNTIMES == 0 ]]; then
+    rm -f -- "${links[@]}"
+    rm -rf -- "$DOTNET_HOME" "$NODE_HOME"
+    rmdir "$RUNTIME_ROOT" 2>/dev/null || true
+    rm -f /etc/profile.d/runix-dotnet.sh
+    ok "runtimes removed"
+  fi
+  if [[ -f $JOURNALD_DIR/runix.conf ]]; then
+    rm -f -- "$JOURNALD_DIR/runix.conf"
+    systemctl restart systemd-journald 2>/dev/null || true
+  fi
+  rm -rf -- "${CONF_DIR:?}" "${LOG_DIR:?}"
+  rm -f -- "$LOCK_DIR"/runix-*.lock /tmp/runix-*.lock
+  rmdir "$APPS_ROOT" 2>/dev/null || true
+  rm -f -- "$target" "$BIN_DIR/runix"
+  ok "runix and everything it created has been removed"
 }
 
 # ───────────────────────────── interactive menu ─────────────────────────────
@@ -1629,6 +1831,7 @@ menu() {
  11) Runtimes: list         12) Runtimes: install from file
  13) Put app behind nginx   14) Deploy history
  15) Disk usage             16) Clean up old releases
+ 17) Update runix from file
   0) Quit
 EOF
     read -r -p "Choose: " c || return 0
@@ -1651,6 +1854,7 @@ EOF
       14) run history -n 30 ;;
       15) run disk ;;
       16) run cleanup ;;
+      17) ask f "New runix file / folder / zip" && run update "$f" ;;
       0|q|quit|exit) return 0 ;;
       *) echo "?" ;;
     esac
@@ -1704,9 +1908,15 @@ ${BO}Disk & history${N}
   cleanup [app] [--keep N]               Delete old/failed releases
   history [app] [-n 50]                  Who deployed/changed what, when, and the result
 
-${BO}Other${N}
-  doctor          Check this server     self-install   Copy to $BIN_DIR/runix
-  (no arguments)  Interactive menu
+${BO}runix itself${N}
+  self-install                           Install this copy to $BIN_DIR/runix
+  update  <runix file | repo folder | runix-main.zip> [--force]   Update runix (offline), keeps a backup
+  update  --rollback                     Go back to the previous runix version
+  refresh [--restart]                    Rewrite all service/nginx files from saved settings (done after update)
+  uninstall                              Remove the runix command only — apps keep running
+  uninstall --purge [--keep-runtimes]    Remove runix AND every app, service, nginx site, runtime and setting it created
+  doctor                                 Check this server
+  (no arguments)                         Interactive menu
 
 Layout: $APPS_ROOT/<app>/{releases,current,shared,data}   config: $APPS_CONF   history: $LOG_DIR/history.log
 Files in <app>/shared/ (e.g. appsettings.Production.json) are copied into every new release.
@@ -1722,7 +1932,7 @@ main() {
   fi
   parse_args "$@"
   case $cmd in
-    deploy|update)   cmd_deploy ;;
+    deploy)          cmd_deploy ;;
     create)          cmd_create ;;
     start|stop|restart|enable|disable) cmd_svc "$cmd" ;;
     status)          cmd_status ;;
@@ -1739,7 +1949,10 @@ main() {
     disk|df)         cmd_disk ;;
     cleanup|clean)   cmd_cleanup ;;
     doctor)          cmd_doctor ;;
-    self-install)    cmd_self_install ;;
+    self-install|install) cmd_self_install ;;
+    update|upgrade)  cmd_update ;;
+    refresh)         cmd_refresh ;;
+    uninstall)       cmd_uninstall ;;
     version|--version|-V) echo "$PROG $VERSION" ;;
     help|-h|--help)  usage ;;
     *) die "unknown command '$cmd' (see: $PROG help)" ;;
