@@ -15,6 +15,7 @@ It needs bash, systemd, tar and coreutils. Some features need more: `.zip` packa
 - [Disk safety](#disk-safety)
 - [History and locking](#history-and-locking)
 - [Day-to-day commands](#day-to-day-commands)
+- [Updating and uninstalling runix](#updating-and-uninstalling-runix)
 - [Layout](#layout)
 
 ## Install
@@ -201,6 +202,43 @@ sudo runix create legacy --dir /srv/legacy-app                  # service for an
 sudo runix create docs --dir /srv/docs-html                     # static folder already on disk
 ```
 
+> `runix update` updates **runix itself**. To update an **app**, deploy its new package: `runix deploy myapi ./myapi-v2.zip`.
+
+## Updating and uninstalling runix
+
+**Update (works offline).** Bring the new version on a USB stick or with scp, in any of these forms: the `runix` file, a `git clone` folder, or GitHub's **Code → Download ZIP** (`runix-main.zip`).
+
+```bash
+sudo runix update ./runix-main.zip      # or: ./runix   or: ./runix-repo-folder/
+sudo runix update --rollback            # undo: go back to the previous version
+```
+
+`update` does the following:
+- Checks the new file before installing: it must be a valid runix script with no syntax errors.
+- Refuses to install an older version unless you pass `--force`.
+- Saves the current version in `/etc/runix/backup/` (the last 3 are kept).
+- Runs `runix refresh`, which regenerates every app's service file and nginx site with the new version. **Apps are not restarted.** The new settings apply at the next restart, and refresh lists which apps changed. Add `--restart` to `runix refresh` to restart them right away, or pass `--no-refresh` to `update` to skip it.
+
+On a machine with internet, the latest version is also available here:
+`curl -fLo runix https://raw.githubusercontent.com/monirujjaman-dev/runix/main/runix`
+
+**Uninstall**
+
+```bash
+sudo runix uninstall                     # removes only the runix command; apps keep running as normal services
+sudo runix uninstall --purge             # removes runix AND everything it created (asks you to type 'purge')
+sudo runix uninstall --purge --keep-runtimes
+```
+
+`--purge` first lists exactly what will be deleted:
+- every app's service, files and system user
+- runix nginx sites
+- runtimes (unless `--keep-runtimes`)
+- `/etc/runix` and the history log
+- the journal cap
+
+It never touches nginx itself, your databases, or files outside these paths.
+
 ## Layout
 
 ```
@@ -212,6 +250,7 @@ sudo runix create docs --dir /srv/docs-html                     # static folder 
 /etc/runix/apps/<name>.env               environment variables (chmod 600)
 /etc/nginx/conf.d/runix-<domain>.conf    generated nginx sites
 /var/log/runix/history.log               operation history
+/etc/runix/backup/                       previous runix versions (for update --rollback)
 /opt/runtimes/{dotnet,node}/             runtimes
 ```
 
