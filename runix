@@ -10,7 +10,7 @@
 #
 set -Eeuo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 PROG="${0##*/}"
 
 APPS_ROOT="${RUNIX_APPS_ROOT:-/opt/apps}"
@@ -137,12 +137,145 @@ check_port() {
   # If this app already runs on this port, the listener is the app itself.
   if [[ $port == "$old" ]] && [[ $(systemctl is-active "$(unit_of "$name")" 2>/dev/null) == active ]]; then return 0; fi
   command -v ss >/dev/null || { warn "'ss' not found — can't check whether port $port is free"; return 0; }
-  line=$(ss -ltnpH "sport = :$port" 2>/dev/null | head -n1) || true
+  line=$(ss -ltnp "sport = :$port" 2>/dev/null | tail -n +2 | head -n1) || true
   if [[ -n $line ]]; then
     who=$(grep -o 'users:(("[^"]*"' <<<"$line" | cut -d'"' -f2) || true
     msg="port $port is already in use${who:+ by '$who'}"
     if [[ ${OPT_FORCE:-0} == 1 ]]; then warn "$msg"; return 0; fi
     die "$msg — stop that program, pick another --port, or pass --force"
+  fi
+  return 0
+}
+
+# ───────────────────────────── platform (distro, systemd, SELinux, firewall) ─────────────────────────────
+OS_RELEASE="${RUNIX_OS_RELEASE:-/etc/os-release}"
+os_field() { sed -n "s/^$1=//p" "$OS_RELEASE" 2>/dev/null | head -n1 | tr -d '"'; }
+os_name()  { local n; n=$(os_field PRETTY_NAME); echo "${n:-unknown Linux}"; }
+
+pkg_family() {
+  if command -v apt-get >/dev/null; then echo apt
+  elif command -v dnf >/dev/null; then echo dnf
+  elif command -v yum >/dev/null; then echo yum
+  elif command -v zypper >/dev/null; then echo zypper
+  elif command -v pacman >/dev/null; then echo pacman
+  else echo unknown; fi
+}
+
+# pkg_hint "<apt pkgs>" "<dnf/yum pkgs>" "<zypper pkgs>" "<pacman pkgs>" → install command for this distro
+pkg_hint() {
+  case $(pkg_family) in
+    apt) echo "apt install $1" ;; dnf) echo "dnf install $2" ;; yum) echo "yum install $2" ;;
+    zypper) echo "zypper install $3" ;; pacman) echo "pacman -S $4" ;; *) echo "install: $2" ;;
+  esac
+}
+
+# systemd version (cached); RUNIX_SYSTEMD_VERSION overrides it for testing
+systemd_ver() {
+  if [[ -z ${_SD_VER:-} ]]; then
+    _SD_VER=${RUNIX_SYSTEMD_VERSION:-$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}' | tr -cd '0-9')}
+    _SD_VER=${_SD_VER:-0}
+  fi
+  echo "$_SD_VER"
+}
+sd_has() { (( $(systemd_ver) >= $1 )); }
+
+# systemctl show -p X --value needs systemd 230+; this works everywhere
+unit_prop() { systemctl show -p "$2" "$1" 2>/dev/null | head -n1 | cut -d= -f2-; }
+
+# enable + start in two steps (systemctl enable --now needs systemd 220+)
+svc_enable_start() { systemctl enable "$1" >/dev/null 2>&1; systemctl start "$1"; }
+svc_stop_disable() { systemctl stop "$1" 2>/dev/null; systemctl disable "$1" >/dev/null 2>&1; return 0; }
+
+same_file() { [[ -f $1 && -f $2 ]] && [[ "$(cat "$1")" == "$(cat "$2")" ]]; }
+
+# ── SELinux (RHEL, Oracle Linux, Rocky, Alma, Fedora: enforcing; Amazon Linux 2023: permissive)
+selinux_mode() { if command -v getenforce >/dev/null; then getenforce 2>/dev/null || echo Disabled; else echo Disabled; fi; }
+selinux_on() { [[ $(selinux_mode) != Disabled ]]; }
+
+# Files copied with 'cp -a' keep their old label (e.g. user_home_t) — give them the default for their new place.
+selinux_relabel() {
+  selinux_on || return 0
+  command -v restorecon >/dev/null && restorecon -RF "$1" 2>/dev/null || true
+}
+
+# Static site folders must be httpd_sys_content_t so nginx may read them.
+selinux_label_static() {
+  local dir=$1
+  selinux_on || return 0
+  if command -v semanage >/dev/null; then
+    semanage fcontext -a -t httpd_sys_content_t "$dir(/.*)?" 2>/dev/null \
+      || semanage fcontext -m -t httpd_sys_content_t "$dir(/.*)?" 2>/dev/null || true
+    restorecon -RF "$dir" 2>/dev/null || true
+  elif command -v chcon >/dev/null; then
+    chcon -R -t httpd_sys_content_t "$dir" 2>/dev/null || true
+    warn "SELinux: labelled $dir with chcon; to make it permanent install semanage ($(pkg_hint policycoreutils-python-utils policycoreutils-python-utils policycoreutils-python-utils policycoreutils)) and run '$PROG refresh'"
+  fi
+}
+
+# nginx (httpd_t) may not open network connections to apps unless this boolean is on.
+selinux_allow_proxy() {
+  selinux_on || return 0
+  command -v getsebool >/dev/null || return 0
+  if getsebool httpd_can_network_connect 2>/dev/null | grep -q ' off$'; then
+    if setsebool -P httpd_can_network_connect 1 2>/dev/null; then
+      ok "SELinux: allowed the web server to connect to apps (httpd_can_network_connect=on)"
+    else
+      warn "SELinux blocks the web server from reaching apps — run: setsebool -P httpd_can_network_connect 1"
+    fi
+  fi
+}
+
+# Label/allow everything the web server needs for the apps on one domain.
+selinux_web_prepare() {
+  local domain=$1 n
+  selinux_on || return 0
+  for n in $(managed_apps); do
+    ( load_conf "$n"
+      [[ $APP_DOMAIN == "$domain" ]] || exit 0
+      if [[ $APP_TYPE == static ]]; then
+        if [[ $APP_RELEASES == yes ]]; then selinux_label_static "$APPS_ROOT/$n/releases"; else selinux_label_static "$APP_WORKDIR"; fi
+      else
+        selinux_allow_proxy
+      fi )
+  done
+}
+
+# ── firewall (firewalld is on by default on RHEL-family servers; ufw on some Ubuntu setups)
+firewall_kind() {
+  if command -v firewall-cmd >/dev/null && [[ $(firewall-cmd --state 2>/dev/null) == running ]]; then echo firewalld
+  elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then echo ufw
+  else echo none; fi
+}
+
+# firewall_hint <port>... : tell the user (don't change the firewall ourselves) if ports are closed
+firewall_hint() {
+  local fw p closed=()
+  fw=$(firewall_kind)
+  case $fw in
+    firewalld)
+      for p in "$@"; do firewall-cmd --query-port="$p/tcp" >/dev/null 2>&1 || {
+        [[ $p == 80 ]] && firewall-cmd --query-service=http >/dev/null 2>&1 && continue
+        [[ $p == 443 ]] && firewall-cmd --query-service=https >/dev/null 2>&1 && continue
+        closed+=("$p"); }; done
+      if ((${#closed[@]})); then
+        warn "firewalld blocks port(s) ${closed[*]} — open with: firewall-cmd --permanent$(printf ' --add-port=%s/tcp' "${closed[@]}") && firewall-cmd --reload"
+      fi ;;
+    ufw)
+      for p in "$@"; do ufw status 2>/dev/null | grep -qE "^$p(/tcp)?[[:space:]]+ALLOW" || closed+=("$p"); done
+      if ((${#closed[@]})); then warn "ufw blocks port(s) ${closed[*]} — open with:$(printf ' ufw allow %s/tcp;' "${closed[@]}")"; fi ;;
+  esac
+  return 0
+}
+
+# ── sudo on RHEL / Oracle Linux / Amazon Linux: secure_path has no /usr/local/bin
+sudo_path_lacks_bin_dir() {
+  local sp
+  sp=$(grep -hsE '^[[:space:]]*Defaults[[:space:]]+secure_path' /etc/sudoers /etc/sudoers.d/* 2>/dev/null | tail -n1)
+  [[ -n $sp && $sp != *"$BIN_DIR"* ]]
+}
+ensure_sudo_link() {
+  if sudo_path_lacks_bin_dir && [[ ! -e /usr/bin/runix ]]; then
+    ln -s "$BIN_DIR/runix" /usr/bin/runix 2>/dev/null && ok "linked /usr/bin/runix (sudo on this distro doesn't search $BIN_DIR)"
   fi
   return 0
 }
@@ -470,35 +603,33 @@ write_unit() {
 
   # resource limits
   if [[ -n $APP_MEMORY ]]; then
-    limits+="MemoryMax=$APP_MEMORY"$'\n'
+    if sd_has 231; then limits+="MemoryMax=$APP_MEMORY"$'\n'; else limits+="MemoryLimit=$APP_MEMORY"$'\n'; fi
     if [[ $APP_TYPE == node ]]; then  # keep V8's heap under the cgroup limit so Node fails cleanly instead of being OOM-killed
       extra+="Environment=NODE_OPTIONS=--max-old-space-size=$(( $(mem_mb "$APP_MEMORY") * 3 / 4 ))"$'\n'
     fi
   fi
   if [[ -n $APP_CPU ]]; then limits+="CPUQuota=$APP_CPU"$'\n'; fi
 
-  # security hardening (turn off per app with --no-harden)
+  # security hardening (turn off per app with --no-harden). Only settings this systemd understands
+  # are written, so the same runix works on systemd 219 (old RHEL 7 / Amazon Linux 2) up to the newest.
   if [[ ${APP_HARDEN:-yes} != no ]]; then
     local ph=true
     [[ $APP_WORKDIR == /home/* || $APP_WORKDIR == /root* ]] && ph=read-only
-    harden="NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=$ph
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectKernelLogs=true
-ProtectControlGroups=true
-ProtectClock=true
-ProtectHostname=true
-RestrictSUIDSGID=true
-RestrictRealtime=true
-LockPersonality=true
-UMask=0027
-ReadWritePaths=$APPS_ROOT/$name/data
-"
+    harden="NoNewPrivileges=true"$'\n'"PrivateTmp=true"$'\n'"ProtectHome=$ph"$'\n'
+    if sd_has 232; then
+      harden+="ProtectSystem=strict"$'\n'"ProtectKernelTunables=true"$'\n'"ProtectKernelModules=true"$'\n'"ProtectControlGroups=true"$'\n'
+      harden+="ReadWritePaths=$APPS_ROOT/$name/data"$'\n'
+    else
+      harden+="ProtectSystem=full"$'\n'   # /usr, /boot, /etc read-only; 'strict' needs systemd 232
+    fi
+    sd_has 231 && harden+="RestrictRealtime=true"$'\n'
+    sd_has 235 && harden+="LockPersonality=true"$'\n'
+    sd_has 242 && harden+="ProtectHostname=true"$'\n'"RestrictSUIDSGID=true"$'\n'
+    sd_has 244 && harden+="ProtectKernelLogs=true"$'\n'
+    sd_has 245 && harden+="ProtectClock=true"$'\n'
+    harden+="UMask=0027"$'\n'
     # fixed-folder apps ('create'): allow writing to the listed sub-folders in place
-    if [[ $APP_RELEASES != yes && -n $APP_WRITABLE ]]; then
+    if [[ $APP_RELEASES != yes && -n $APP_WRITABLE ]] && sd_has 232; then
       for p in ${APP_WRITABLE//,/ }; do harden+="ReadWritePaths=-$APP_WORKDIR/$p"$'\n'; done
     fi
   fi
@@ -530,7 +661,7 @@ ${limits}${harden}
 [Install]
 WantedBy=multi-user.target
 EOF
-  if [[ -f $unit ]] && cmp -s "$unit.tmp" "$unit"; then
+  if same_file "$unit.tmp" "$unit"; then
     rm -f "$unit.tmp"; UNIT_CHANGED=0
   else
     mv "$unit.tmp" "$unit"; UNIT_CHANGED=1
@@ -554,14 +685,14 @@ health_check() {
   local unit n0 n1 i state
   unit=$(unit_of "$1")
   if [[ ${APP_TYPE:-} != static ]]; then
-    n0=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
+    n0=$(unit_prop "$unit" NRestarts)
     for ((i = 0; i < OPT_WAIT; i++)); do
       sleep 1
       state=$(systemctl is-active "$unit" 2>/dev/null) || true
       [[ $state == failed ]] && break
     done
     state=$(systemctl is-active "$unit" 2>/dev/null) || true
-    n1=$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)
+    n1=$(unit_prop "$unit" NRestarts)
     [[ $state == active && $n1 == "$n0" ]] || return 1
   fi
   if [[ -n ${APP_HEALTH:-} ]]; then
@@ -616,15 +747,13 @@ mark_failed() {
   echo "$1.failed"
 }
 
+# Keep <keep> releases in total: the live one plus the newest others.
 prune_releases() {
-  local base=$1 keep=$2 cur rels=() i n
+  local base=$1 keep=$2 cur rels=() others=() r i
   cur=$(readlink -f "$base/current" 2>/dev/null || true)
   mapfile -t rels < <(list_releases "$base")
-  n=${#rels[@]}
-  for ((i = 0; i < n - keep; i++)); do
-    [[ ${rels[i]} == "$cur" ]] && continue
-    rm -rf -- "${rels[i]}"
-  done
+  for r in "${rels[@]}"; do [[ $r == "$cur" ]] || others+=("$r"); done
+  for ((i = 0; i < ${#others[@]} - (keep - 1); i++)); do rm -rf -- "${others[i]}"; done
   return 0
 }
 
@@ -750,6 +879,7 @@ nginx_apply() {
   fi
   if [[ -n $content && -f $f && $(cat "$f") == "$content" ]]; then return 0; fi
   if [[ -z $content && ! -f $f ]]; then return 0; fi
+  [[ -n $content ]] && selinux_web_prepare "$domain"
   [[ -f $f ]] && cp -p "$f" "$f.bak"
   if [[ -z $content ]]; then rm -f -- "$f"; else printf '%s\n' "$content" >"$f"; fi
   if ! out=$(nginx -t 2>&1); then
@@ -759,8 +889,13 @@ nginx_apply() {
   fi
   rm -f -- "$f.bak"
   if [[ $(systemctl is-active nginx 2>/dev/null) == active ]]; then systemctl reload nginx
-  else systemctl enable --now nginx >/dev/null 2>&1 || warn "could not start nginx: systemctl status nginx"; fi
+  else svc_enable_start nginx || warn "could not start nginx: systemctl status nginx"; fi
   if [[ -z $content ]]; then ok "nginx: removed site $domain"; else ok "nginx: $domain updated and reloaded"; fi
+  # Some distros (Arch, custom builds) don't load conf.d/*.conf from nginx.conf
+  if [[ -n $content ]] && ! nginx -T 2>/dev/null | grep -qF "# configuration file $f:"; then
+    warn "nginx is not loading $NGINX_DIR — add this line inside the http { } block of nginx.conf, then run '$PROG refresh':"
+    warn "    include $NGINX_DIR/*.conf;"
+  fi
 }
 
 # ───────────────────────────── caddy ─────────────────────────────
@@ -868,7 +1003,7 @@ caddy_ensure_import() {
 
 caddy_reload() {
   if [[ $(systemctl is-active caddy 2>/dev/null) == active ]]; then systemctl reload caddy
-  else systemctl enable --now caddy >/dev/null 2>&1 || warn "could not start caddy: systemctl status caddy"; fi
+  else svc_enable_start caddy || warn "could not start caddy: systemctl status caddy"; fi
 }
 
 # Write the domain's site, check the whole config with 'caddy validate', reload; restore on failure.
@@ -883,6 +1018,7 @@ caddy_apply() {
   mkdir -p "$CADDY_DIR" "$CADDY_LOG_DIR"
   if id -u caddy >/dev/null 2>&1; then chown caddy: "$CADDY_LOG_DIR" 2>/dev/null || true; fi
   caddy_ensure_import
+  [[ -n $content ]] && selinux_web_prepare "$domain"
   [[ -f $f ]] && cp -p "$f" "$f.bak"
   if [[ -z $content ]]; then rm -f -- "$f"; else printf '%s\n' "$content" >"$f"; fi
   if ! out=$(caddy validate --config "$CADDYFILE" --adapter caddyfile 2>&1); then
@@ -963,7 +1099,7 @@ cmd_proxy() {
   done
   other=$([[ $kind == nginx ]] && echo caddy || echo nginx)
   if [[ $(systemctl is-active "$other" 2>/dev/null) == active ]]; then
-    warn "$other is also running — both want ports 80/443. If you only use $kind: systemctl disable --now $other"
+    warn "$other is also running — both want ports 80/443. If you only use $kind: systemctl stop $other && systemctl disable $other"
   fi
 
   local rebind=0 conf; conf=$(conf_of "$name")
@@ -987,6 +1123,7 @@ cmd_proxy() {
   fi
   log_history "$name" "$kind" ok "domain=$APP_DOMAIN path=$APP_PATH${APP_SSL_CERT:+ ssl}${APP_TLS:+ tls=$APP_TLS}"
   echo "  URL: $(app_url)"
+  if [[ -n $APP_SSL_CERT || ( $kind == caddy && -n $APP_TLS ) ]]; then firewall_hint 80 443; else firewall_hint 80; fi
   if [[ $kind == caddy && $APP_TLS == internal ]]; then
     echo "  ${D}Browsers will warn until they trust Caddy's local CA: copy /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt to client machines.${N}"
   fi
@@ -1063,6 +1200,7 @@ cmd_deploy() {
   CLEANUP_DIR=$rel
   info "Unpacking $(basename "$src")"
   extract_to "$src" "$rel"
+  selinux_relabel "$rel"
 
   if [[ -n $OPT_EXEC ]]; then APP_TYPE=exec; APP_EXEC=$OPT_EXEC; fi
   if [[ -n $OPT_TYPE ]]; then APP_TYPE=$OPT_TYPE; fi
@@ -1108,6 +1246,7 @@ cmd_deploy() {
 
   if [[ $APP_TYPE == static ]]; then
     chmod -R a+rX "$rel"
+    selinux_label_static "$base/releases"
   else
     ensure_user "$APP_USER" "$base/data"
     if [[ $APP_TYPE == dotnet && $APP_ENTRY != *.dll ]]; then chmod +x "$rel/$APP_ENTRY"; fi
@@ -1136,6 +1275,7 @@ cmd_deploy() {
         [[ -n $APP_DOMAIN ]] || echo "  serve it with: $PROG nginx $name --domain <domain or IP>   (or: $PROG caddy ...)"
       else
         ok "$name is running — release $(basename "$rel")${APP_PORT:+ on ${APP_BIND:-0.0.0.0}:$APP_PORT}"
+        if [[ -n $APP_PORT && -z $APP_DOMAIN ]] && ! is_loopback "${APP_BIND:-0.0.0.0}"; then firewall_hint "$APP_PORT"; fi
       fi
     else
       [[ $APP_TYPE == static ]] || show_fail_logs "$name"
@@ -1415,7 +1555,7 @@ cmd_status() {
       printf '  %-10s %s\n' Data "$APPS_ROOT/$name/data" Env "$(env_of "$name")"
       [[ -n $APP_WRITABLE ]] && printf '  %-10s %s\n' Writable "$APP_WRITABLE (stored in data/)"
       printf '  %-10s %s\n' Hardened "${APP_HARDEN:-yes}"
-      mem=$(systemctl show -p MemoryCurrent --value "$(unit_of "$name")" 2>/dev/null) || true
+      mem=$(unit_prop "$(unit_of "$name")" MemoryCurrent) || true
       [[ $mem =~ ^[0-9]+$ ]] && mem=$(human "$mem") || mem="-"
       printf '  %-10s %s\n' Memory "$mem used${APP_MEMORY:+ / limit $APP_MEMORY}" CPU "${APP_CPU:-no limit}"
       if [[ $APP_TYPE == node ]]; then printf '  %-10s %s\n' Node "$(node_bin "$APP_RUNTIME" 2>/dev/null || echo 'NOT FOUND')"; fi
@@ -1508,7 +1648,7 @@ cmd_remove() {
   fi
   hist_begin "$name" remove "$([[ $OPT_PURGE == 1 ]] && echo purge)"
   if [[ ${APP_TYPE:-} != static ]]; then
-    systemctl disable --now "$(unit_of "$name")" 2>/dev/null || true
+    svc_stop_disable "$(unit_of "$name")"
     rm -f -- "$unitf"
     systemctl daemon-reload
     systemctl reset-failed "$(unit_of "$name")" 2>/dev/null || true
@@ -1539,7 +1679,7 @@ cmd_history() {
     -e "s/result=(ok)/result=${G}\1${N}/" -e "s/result=(failed|rolled-back)/result=${R}\1${N}/"
 }
 
-journal_limit() { sed -n 's/^SystemMaxUse=//p' "$JOURNALD_DIR/runix.conf" 2>/dev/null; }
+journal_limit() { sed -n 's/^SystemMaxUse=//p' "$JOURNALD_DIR/runix.conf" 2>/dev/null || true; }
 
 cmd_disk() {
   local n base rels size data failed
@@ -1641,10 +1781,10 @@ dotnet_deps_check() {
   local libs lc; lc=$(command -v ldconfig || echo /sbin/ldconfig)
   libs=$("$lc" -p 2>/dev/null || true)
   if ! grep -q 'libicu' <<<"$libs"; then
-    warn "libicu not found. Install it from an offline package (libicu*.deb/.rpm), or run apps in invariant mode:"
-    warn "   $PROG env <app> set DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1"
+    warn "libicu not found — .NET needs it. Install it (offline package): $(pkg_hint 'libicu74 (or libicu72/libicu70 — apt-cache search libicu)' libicu libicu icu)"
+    warn "   or run apps without it: $PROG env <app> set DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1"
   fi
-  grep -q 'libssl\.so' <<<"$libs" || warn "libssl not found — HTTPS calls from .NET will fail"
+  grep -q 'libssl\.so' <<<"$libs" || warn "libssl not found — HTTPS calls from .NET will fail. Install: $(pkg_hint libssl3 openssl-libs libopenssl3 openssl)"
   if [[ -x $DOTNET_HOME/dotnet ]] && command -v ldd >/dev/null; then
     local miss; miss=$(ldd "$DOTNET_HOME/dotnet" 2>/dev/null | grep 'not found' || true)
     [[ -z $miss ]] || warn "missing libraries for dotnet:"$'\n'"$miss"
@@ -1670,7 +1810,11 @@ install_node() {
   rm -rf -- "${NODE_HOME:?}/$ver"
   mv "$inner" "$NODE_HOME/$ver"
   rm -rf -- "$tmp"; CLEANUP_DIR=""
-  "$NODE_HOME/$ver/bin/node" --version >/dev/null 2>&1 || warn "node $ver installed but won't run on this system (glibc too old?)"
+  if ! "$NODE_HOME/$ver/bin/node" --version >/dev/null 2>&1; then
+    local glibc; glibc=$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || true)
+    warn "node $ver is installed but doesn't run here${glibc:+ (glibc $glibc)} — official Node 18+ builds need glibc 2.28+."
+    warn "   Use a newer distro, or the 'glibc-217' build from unofficial-builds.nodejs.org."
+  fi
   if [[ ! -e $NODE_HOME/current || $OPT_DEFAULT == 1 ]]; then
     node_use "$ver"
   else
@@ -1755,13 +1899,43 @@ cmd_runtime() {
 }
 
 cmd_doctor() {
-  local c
-  echo "${BO}$PROG $VERSION${N}"
-  for c in systemctl journalctl tar useradd curl unzip python3 xz flock ss nginx caddy; do
-    if command -v "$c" >/dev/null; then ok "$c"; else warn "$c not found"; fi
+  local c sd mode fw need
+  echo "${BO}$PROG $VERSION${N} on ${BO}$(os_name)${N} ($(uname -m), packages: $(pkg_family))"
+  echo
+  echo "${BO}Required${N}"
+  for c in bash systemctl journalctl tar gzip useradd flock sha256sum numfmt find; do
+    if command -v "$c" >/dev/null; then ok "$c"; else warn "$c not found — $(pkg_hint "$c" "$c" "$c" "$c")"; fi
   done
-  if [[ -d /run/systemd/system ]]; then ok "systemd is running"; else warn "systemd doesn't seem to be PID 1 here (container?)"; fi
+  (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )) || warn "bash ${BASH_VERSION} is too old — runix needs bash 4.2+"
+  sd=$(systemd_ver)
+  if [[ -d /run/systemd/system ]]; then ok "systemd $sd is running"; else warn "systemd doesn't seem to be PID 1 here (container?) — runix needs systemd"; fi
+  if (( sd > 0 && sd < 232 )); then warn "systemd $sd is old: services get a lighter sandbox (ProtectSystem=full). systemd 232+ gets the full one."; fi
+  echo
+  echo "${BO}Optional${N}"
+  for c in "unzip:.zip packages:unzip:unzip:unzip:unzip" "xz:.tar.xz files (Node.js):xz-utils:xz:xz:xz" "ss:port checks:iproute2:iproute:iproute2:iproute2" \
+           "curl:--health-url:curl:curl:curl:curl" "nginx:web server:nginx:nginx:nginx:nginx" "caddy:web server:caddy:caddy:caddy:caddy"; do
+    IFS=: read -r c need a d z p <<<"$c"
+    if command -v "$c" >/dev/null; then ok "$c"; else printf '  %s-%s %s not found (needed for %s) — %s\n' "$D" "$N" "$c" "$need" "$(pkg_hint "$a" "$d" "$z" "$p")"; fi
+  done
+  echo
+  echo "${BO}Security & network${N}"
+  mode=$(selinux_mode)
+  case $mode in
+    Enforcing)  ok "SELinux enforcing — runix labels static sites and enables httpd_can_network_connect for nginx when needed"
+                command -v semanage >/dev/null || warn "semanage missing — labels won't survive a relabel: $(pkg_hint policycoreutils-python-utils policycoreutils-python-utils policycoreutils-python-utils policycoreutils)" ;;
+    Permissive) ok "SELinux permissive (denials are only logged)" ;;
+    *)          ok "SELinux off" ;;
+  esac
+  fw=$(firewall_kind)
+  case $fw in
+    firewalld) warn "firewalld is active — open ports you serve: firewall-cmd --permanent --add-service=http --add-service=https && firewall-cmd --reload" ;;
+    ufw)       warn "ufw is active — open ports you serve: ufw allow 80/tcp; ufw allow 443/tcp" ;;
+    *)         ok "no host firewall active (check your cloud security group / network firewall)" ;;
+  esac
+  if sudo_path_lacks_bin_dir && [[ ! -e /usr/bin/runix ]]; then warn "sudo here doesn't search $BIN_DIR — run '$PROG self-install' to add /usr/bin/runix"; fi
   [[ $EUID -eq 0 ]] || warn "not root — most commands need sudo"
+  echo
+  echo "${BO}Storage${N}"
   echo "  apps:     $APPS_ROOT"
   echo "  config:   $APPS_CONF"
   echo "  runtimes: $RUNTIME_ROOT"
@@ -1783,6 +1957,7 @@ cmd_self_install() {
   install -m 755 "$me" "$BIN_DIR/runix"
   log_history - self-install ok "version=$VERSION"
   ok "runix $VERSION installed to $BIN_DIR/runix"
+  ensure_sudo_link
 }
 
 # ───────────────────────────── self management: update / uninstall ─────────────────────────────
@@ -1862,7 +2037,7 @@ cmd_update() {
   new=$(find_new_script "$(readlink -f "$src")")
   check_script "$new"
   nv=$(script_version "$new")
-  if [[ $nv == "$cur" ]] && cmp -s "$new" "$target"; then ok "runix $cur is already installed — nothing to do"; return 0; fi
+  if [[ $nv == "$cur" ]] && same_file "$new" "$target"; then ok "runix $cur is already installed — nothing to do"; return 0; fi
   if ! version_gt "$nv" "$cur" && [[ $nv != "$cur" ]]; then
     [[ $OPT_FORCE == 1 ]] || die "$src is runix $nv, older than the installed $cur — pass --force to downgrade"
     warn "downgrading $cur → $nv"
@@ -1870,6 +2045,7 @@ cmd_update() {
   hist_begin - self-update "from=$cur to=$nv"
   info "Updating runix $cur → $nv ($target)"
   install_self "$new"
+  [[ $target == "$BIN_DIR/runix" ]] && ensure_sudo_link
   hist_done ok
   ok "runix $nv installed (old version saved in $SELF_BACKUP_DIR — undo with: $PROG update --rollback)"
 
@@ -1918,6 +2094,7 @@ cmd_uninstall() {
     confirm "Remove $target?" || { echo "cancelled"; return 0; }
     log_history - uninstall ok "keep-everything"
     rm -f -- "$target" "$BIN_DIR/runix"
+  if [[ -L /usr/bin/runix && $(readlink /usr/bin/runix) == "$BIN_DIR/runix" ]]; then rm -f /usr/bin/runix; fi
     ok "runix removed. Reinstall any time with: sudo ./runix self-install"
     return 0
   fi
@@ -1979,6 +2156,7 @@ cmd_uninstall() {
   rm -f -- "$LOCK_DIR"/runix-*.lock /tmp/runix-*.lock
   rmdir "$APPS_ROOT" 2>/dev/null || true
   rm -f -- "$target" "$BIN_DIR/runix"
+  if [[ -L /usr/bin/runix && $(readlink /usr/bin/runix) == "$BIN_DIR/runix" ]]; then rm -f /usr/bin/runix; fi
   ok "runix and everything it created has been removed"
 }
 

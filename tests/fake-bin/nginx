@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# nginx -t: fail on BADCONF or unbalanced braces;  nginx -T: list loaded files like the real one
+for f in "$RUNIX_NGINX_DIR"/*.conf; do
+  [[ -f $f ]] || continue
+  if grep -q BADCONF "$f"; then echo "nginx: [emerg] bad config in $f"; exit 1; fi
+  o=$(tr -cd '{' <"$f" | wc -c); c=$(tr -cd '}' <"$f" | wc -c)
+  [[ $o -eq $c ]] || { echo "nginx: [emerg] unbalanced braces in $f"; exit 1; }
+  [[ $1 == -T ]] && { [[ -n ${RUNIX_TEST_NGINX_NO_CONFD:-} ]] || echo "# configuration file $f:"; }
+done
+echo "nginx: configuration file test is successful" >&2

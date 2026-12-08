@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Test double for systemctl: starts ExecStart from the unit file as a background process.
+# Used by tests/run.sh only (containers / CI have no running systemd).
+S=${RUNIX_TEST_STATE:?}; U=${RUNIX_UNIT_DIR:?}
+[[ $1 == --version ]] && { echo "systemd ${RUNIX_TEST_SYSTEMD:-252} (fake)"; exit 0; }
+if [[ $1 == show ]]; then   # systemctl show -p PROP UNIT
+  case $3 in NRestarts) echo "NRestarts=0" ;; MemoryCurrent) echo "MemoryCurrent=52428800" ;; *) echo "$3=" ;; esac; exit 0
+fi
+args=(); for a in "$@"; do [[ $a == -* ]] && continue; args+=("$a"); done
+act=${args[0]:-}; unit=${args[${#args[@]}-1]:-}
+if [[ $unit == nginx* || $unit == caddy* || $unit == systemd-journald* ]]; then
+  [[ $act == is-active ]] && echo active; [[ $act == reload ]] && echo "reload $unit" >>"$S/webserver.log"; exit 0
+fi
+# running = process exists and is not a zombie (container PID 1 may not reap exited children)
+alive() {
+  local pid st
+  [[ -f $S/$1.pid ]] || return 1
+  pid=$(cat "$S/$1.pid"); st=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)
+  [[ -n $st && $st != Z ]]
+}
+stop() {
+  if alive "$1"; then local p; p=$(cat "$S/$1.pid"); pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; fi
+  rm -f "$S/$1.pid"
+}
+start() {
+  local f=$U/$1 wd exec envs=() ef
+  [[ -f $f ]] || { echo "Unit $1 not found." >&2; exit 5; }
+  wd=$(sed -n 's/^WorkingDirectory=//p' "$f"); exec=$(sed -n 's/^ExecStart=//p' "$f")
+  while read -r l; do envs+=("$l"); done < <(sed -n 's/^Environment=//p' "$f")
+  ef=$(sed -n 's/^EnvironmentFile=-//p' "$f")
+  (
+    for fd in /proc/$BASHPID/fd/*; do n=${fd##*/}; [[ $n -gt 2 ]] && eval "exec $n>&-" 2>/dev/null; done
+    cd "$wd" || exit 1
+    export "${envs[@]}"
+    if [[ -f $ef ]]; then set -a; . "$ef"; set +a; fi
+    eval "exec $exec"
+  ) >>"$S/$1.log" 2>&1 </dev/null &
+  echo $! >"$S/$1.pid"
+}
+case $act in
+  daemon-reload|reset-failed) : ;;
+  enable) touch "$S/$unit.enabled" ;;
+  disable) rm -f "$S/$unit.enabled" ;;
+  start) start "$unit" ;;
+  restart) stop "$unit"; start "$unit" ;;
+  stop) stop "$unit" ;;
+  is-active) if alive "$unit"; then echo active; elif [[ -f $S/$unit.log ]]; then echo failed; exit 3; else echo inactive; exit 3; fi ;;
+  is-enabled) if [[ -f $S/$unit.enabled ]]; then echo enabled; else echo disabled; exit 1; fi ;;
+  cat) [[ -f $U/$unit ]] && cat "$U/$unit" || exit 1 ;;
+  status) echo "● $unit (fake)"; alive "$unit" && echo "   Active: active (running)" || echo "   Active: inactive"; exit 0 ;;
+  *) : ;;
+esac

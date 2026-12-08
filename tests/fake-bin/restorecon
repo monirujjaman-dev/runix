@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+echo "restorecon $*" >>"$RUNIX_TEST_STATE/selinux.log"

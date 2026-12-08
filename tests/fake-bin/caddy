@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+[[ $1 == validate ]] || { echo "v2.0.0 (fake)"; exit 0; }
+cfg=$3; files=("$cfg")
+while read -r g; do for f in $g; do [[ -f $f ]] && files+=("$f"); done; done < <(sed -n 's/^import //p' "$cfg")
+for f in "${files[@]}"; do
+  if grep -q BADCONF "$f"; then echo "Error: adapting config: bad directive in $f"; exit 1; fi
+  o=$(tr -cd '{' <"$f" | wc -c); c=$(tr -cd '}' <"$f" | wc -c)
+  [[ $o -eq $c ]] || { echo "Error: unbalanced braces in $f"; exit 1; }
+done
+echo "Valid configuration"

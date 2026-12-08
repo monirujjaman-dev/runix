@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+echo "${RUNIX_TEST_SELINUX:-Disabled}"

@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+[[ $1 == httpd_can_network_connect ]] && { grep -q "setsebool -P httpd_can_network_connect 1" "$RUNIX_TEST_STATE/selinux.log" 2>/dev/null && echo "httpd_can_network_connect --> on" || echo "httpd_can_network_connect --> off"; }

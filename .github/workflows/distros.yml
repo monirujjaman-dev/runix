@@ -1,0 +1,64 @@
+name: distro tests
+
+# Runs tests/run.sh inside each distro's official container image.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          # Debian family
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:12
+          - debian:13
+          # RHEL family
+          - oraclelinux:8
+          - oraclelinux:9
+          - oraclelinux:10
+          - rockylinux:8
+          - rockylinux:9
+          - almalinux:8
+          - almalinux:9
+          - almalinux:10
+          - quay.io/centos/centos:stream9
+          - fedora:latest
+          # Amazon
+          - amazonlinux:2023
+          # SUSE / Arch
+          - opensuse/leap:15.6
+          - opensuse/tumbleweed
+          - archlinux:latest
+    steps:
+      - name: Install base tools
+        shell: sh
+        run: |
+          set -e
+          PKGS_COMMON="bash tar gzip unzip zip findutils diffutils git"
+          if command -v apt-get >/dev/null; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $PKGS_COMMON xz-utils util-linux iproute2 passwd procps ca-certificates >/dev/null
+          elif command -v dnf >/dev/null; then
+            dnf install -y -q $PKGS_COMMON xz util-linux iproute shadow-utils procps-ng which >/dev/null
+          elif command -v microdnf >/dev/null; then
+            microdnf install -y $PKGS_COMMON xz util-linux iproute shadow-utils procps-ng which >/dev/null
+          elif command -v zypper >/dev/null; then
+            zypper -n -q install $PKGS_COMMON xz util-linux iproute2 shadow procps which >/dev/null
+          elif command -v pacman >/dev/null; then
+            pacman -Sy --noconfirm --needed $PKGS_COMMON xz util-linux iproute2 shadow procps-ng which >/dev/null
+          fi
+      - uses: actions/checkout@v4
+      - name: Run runix tests
+        shell: bash
+        run: bash tests/run.sh
