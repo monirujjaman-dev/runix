@@ -5,6 +5,7 @@ Apps run as systemd services, and **nginx or Caddy** sits in front as reverse pr
 It needs bash, systemd, tar and coreutils. Some features need more: `.zip` packages need `unzip` or `python3`, domains need nginx or Caddy, and port checks need `ss`.
 
 ## Contents
+- [Supported Linux distributions](#supported-linux-distributions)
 - [Install](#install)
 - [1. Install runtimes](#1-install-runtimes-only-once-from-files-you-carry-over)
 - [2. Make a package](#2-make-a-package-on-your-build-machine)
@@ -18,6 +19,47 @@ It needs bash, systemd, tar and coreutils. Some features need more: `.zip` packa
 - [Day-to-day commands](#day-to-day-commands)
 - [Updating and uninstalling runix](#updating-and-uninstalling-runix)
 - [Layout](#layout)
+
+## Supported Linux distributions
+
+runix works on any Linux that uses **systemd** and has **bash 4.2+**. The distros below are tested automatically on every change by [GitHub Actions](.github/workflows/distros.yml), which runs `tests/run.sh` inside each distro's official container image:
+
+| Family | Tested versions | Install deps |
+|---|---|---|
+| Ubuntu | 22.04, 24.04 | `apt install unzip xz-utils` |
+| Debian | 11, 12, 13 | `apt install unzip xz-utils` |
+| Oracle Linux | 8, 9, 10 | `dnf install unzip` |
+| Rocky / AlmaLinux | 8, 9 (Alma 10) | `dnf install unzip` |
+| CentOS Stream | 9 | `dnf install unzip` |
+| Fedora | latest | `dnf install unzip` |
+| Amazon Linux | 2023 | `dnf install unzip tar` |
+| openSUSE | Leap 15.6, Tumbleweed | `zypper install unzip` |
+| Arch Linux | latest | `pacman -S unzip` |
+
+`runix doctor` shows what is missing on your server and prints the right install command for your distro.
+
+**Not supported:**
+- Alpine Linux, because it uses OpenRC instead of systemd.
+- Amazon Linux 2 and CentOS 7. Both are past end of life. Their old glibc can't run Node.js 18+ either.
+
+On systemd versions older than 232, runix still works, but services get a lighter sandbox (`ProtectSystem=full`).
+
+### What runix handles for you on each family
+
+**RHEL, Oracle Linux, Rocky, Alma, Fedora, CentOS Stream, Amazon Linux 2023**
+- **sudo:** on these distros `sudo` doesn't search `/usr/local/bin`. `runix self-install` therefore also links `/usr/bin/runix`, so `sudo runix ...` works.
+- **SELinux** (enforcing on RHEL and its clones, permissive on Amazon Linux 2023):
+  - For nginx proxying apps, runix turns on `httpd_can_network_connect`. Without it nginx returns 502 errors.
+  - Static sites are labelled `httpd_sys_content_t` (with `semanage` if it's installed, otherwise `chcon`).
+  - Files copied from your home folder are given the correct label.
+- **firewalld** is on by default. runix doesn't change your firewall, but it tells you the exact `firewall-cmd` command to open the ports an app or site needs. On Ubuntu, it does the same for `ufw` when ufw is enabled.
+
+**Arch Linux**
+- Arch's default `nginx.conf` doesn't load `conf.d/`. runix detects this and tells you the `include` line to add.
+
+**All distros**
+- **systemd version:** runix reads it and only writes service settings it understands. Running `runix refresh` after a distro upgrade switches on the newer sandbox settings.
+- **Node.js:** official Node 18+ builds need glibc 2.28 or newer. If a Node version can't run on the server, `runix runtime install` warns you.
 
 ## Install
 

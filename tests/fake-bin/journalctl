@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+S=${RUNIX_TEST_STATE:?}; u=""; n=100
+while (($#)); do case $1 in -u) u=$2; shift ;; -n) n=$2; shift ;; --disk-usage) echo "Archived and active journals take up 8.0M in the file system."; exit 0 ;; esac; shift; done
+[[ -n $u ]] && tail -n "$n" "$S/$u.log" 2>/dev/null
+exit 0
