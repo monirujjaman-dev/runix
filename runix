@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# runix — offline deploy & service manager for .NET, Node.js and static apps on systemd Linux.
+# runix — offline deploy & service manager for .NET, Node.js and static apps on systemd Linux (nginx or caddy in front).
 #
 #   runix deploy myapi ./publish.tar.gz --port 5000
 #   runix logs myapi -f
@@ -10,7 +10,7 @@
 #
 set -Eeuo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 PROG="${0##*/}"
 
 APPS_ROOT="${RUNIX_APPS_ROOT:-/opt/apps}"
@@ -23,6 +23,9 @@ LOG_DIR="${RUNIX_LOG_DIR:-/var/log/runix}"
 LOCK_DIR="${RUNIX_LOCK_DIR:-/run/lock}"
 NGINX_DIR="${RUNIX_NGINX_DIR:-/etc/nginx/conf.d}"
 NGINX_LOG_DIR="${RUNIX_NGINX_LOG_DIR:-/var/log/nginx}"
+CADDYFILE="${RUNIX_CADDYFILE:-/etc/caddy/Caddyfile}"
+CADDY_DIR="${RUNIX_CADDY_DIR:-/etc/caddy/runix}"
+CADDY_LOG_DIR="${RUNIX_CADDY_LOG_DIR:-/var/log/caddy}"
 JOURNALD_DIR="${RUNIX_JOURNALD_DIR:-/etc/systemd/journald.conf.d}"
 MIN_FREE_MB="${RUNIX_MIN_FREE_MB:-500}"
 
@@ -32,7 +35,7 @@ NODE_HOME="$RUNTIME_ROOT/node"
 SYS_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 CONF_VARS=(APP_TYPE APP_ENTRY APP_EXEC APP_WORKDIR APP_USER APP_USER_CREATED APP_PORT APP_RUNTIME APP_DESC APP_RELEASES APP_HEALTH
-           APP_BIND APP_MEMORY APP_CPU APP_HARDEN APP_WRITABLE APP_DOMAIN APP_PATH APP_SSL_CERT APP_SSL_KEY APP_MAX_BODY)
+           APP_BIND APP_MEMORY APP_CPU APP_HARDEN APP_WRITABLE APP_DOMAIN APP_PATH APP_SSL_CERT APP_SSL_KEY APP_MAX_BODY APP_PROXY APP_TLS)
 
 # ───────────────────────────── output helpers ─────────────────────────────
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
@@ -192,7 +195,7 @@ parse_args() {
   OPT_DEFAULT=0 OPT_SHOW=0 OPT_RESTART=0 OPT_KIND=''
   OPT_BIND='' OPT_MEMORY='' OPT_CPU='' OPT_WRITABLE='' OPT_HARDEN='' OPT_DOMAIN='' OPT_PATH=''
   OPT_SSL_CERT='' OPT_SSL_KEY='' OPT_MAX_BODY='' OPT_OFF=0 OPT_JOURNAL_MAX=''
-  OPT_ROLLBACK=0 OPT_NO_REFRESH=0 OPT_KEEP_RUNTIMES=0
+  OPT_ROLLBACK=0 OPT_NO_REFRESH=0 OPT_KEEP_RUNTIMES=0 OPT_TLS=''
   ASSUME_YES=${ASSUME_YES:-0}
   need() { [[ $# -ge 2 ]] || die "option $1 needs a value"; }
   while (($#)); do
@@ -230,6 +233,7 @@ parse_args() {
       --max-body)    need "$@"; OPT_MAX_BODY=$2; shift ;;
       --journal-max) need "$@"; OPT_JOURNAL_MAX=${2^^}; shift ;;
       --off)         OPT_OFF=1 ;;
+      --tls)         need "$@"; OPT_TLS=$2; shift ;;
       --rollback)    OPT_ROLLBACK=1 ;;
       --no-refresh)  OPT_NO_REFRESH=1 ;;
       --keep-runtimes) OPT_KEEP_RUNTIMES=1 ;;
@@ -262,6 +266,7 @@ parse_args() {
   [[ -z $OPT_JOURNAL_MAX || $OPT_JOURNAL_MAX =~ ^[0-9]+[KMG]$ ]] || die "--journal-max must look like 500M or 2G"
   [[ -z $OPT_BIND || $OPT_BIND =~ ^([0-9.]+|[0-9a-fA-F:]+|localhost)$ ]] || die "--bind must be an IP address, e.g. 127.0.0.1"
   [[ -z $OPT_DOMAIN || $OPT_DOMAIN =~ ^[A-Za-z0-9*][A-Za-z0-9.*_-]*$ ]] || die "invalid --domain '$OPT_DOMAIN'"
+  [[ -z $OPT_TLS || $OPT_TLS =~ ^(internal|auto|off)$ ]] || die "--tls must be internal, auto or off"
   [[ -z $OPT_MAX_BODY || $OPT_MAX_BODY =~ ^[0-9]+[kKmMgG]?$ ]] || die "--max-body must look like 50m"
   [[ -z $OPT_WRITABLE || ! $OPT_WRITABLE =~ (^|,)(/|\.\.)|/\.\./ ]] || die "--writable paths are relative to the app folder (e.g. logs,wwwroot/uploads)"
   if [[ -n $OPT_PATH ]]; then
@@ -685,7 +690,7 @@ nginx_render() {     # prints the config for a domain (run in a subshell: it loa
   local domain=$1 n seen=" " locs="" cert="" key="" body="50m" apps=""
   for n in $(managed_apps); do
     load_conf "$n"
-    [[ $APP_DOMAIN == "$domain" ]] || continue
+    [[ $APP_DOMAIN == "$domain" && ${APP_PROXY:-nginx} == nginx ]] || continue
     local p=${APP_PATH:-/}
     [[ $seen == *" $p "* ]] && die "two apps on $domain use the same path $p"
     seen+="$p "; apps+=" $n"
@@ -733,9 +738,11 @@ EOF
 nginx_apply() {
   local domain=$1 f content out
   [[ -n $domain ]] || return 0
-  command -v nginx >/dev/null || die "nginx is not installed — install it (offline .deb/.rpm) first"
   f=$(nginx_file "$domain")
   content=$(nginx_render "$domain") || exit 1
+  if [[ -n $content && -f $f && $(cat "$f") == "$content" ]]; then return 0; fi
+  if [[ -z $content && ! -f $f ]]; then return 0; fi
+  command -v nginx >/dev/null || die "nginx is not installed — install it (offline .deb/.rpm) first"
   mkdir -p "$NGINX_DIR"
   if [[ ! -f $NGINX_DIR/runix-00-common.conf ]]; then
     printf '# Managed by %s\nmap $http_upgrade $runix_connection_upgrade {\n    default upgrade;\n    ""      close;\n}\n' "$PROG" \
@@ -756,71 +763,233 @@ nginx_apply() {
   if [[ -z $content ]]; then ok "nginx: removed site $domain"; else ok "nginx: $domain updated and reloaded"; fi
 }
 
-cmd_nginx() {
-  local name=${POS[0]:-} old_domain n
+# ───────────────────────────── caddy ─────────────────────────────
+# Each domain gets $CADDY_DIR/runix-<domain>.caddy, pulled into the main Caddyfile with one
+# 'import' line. Offline-friendly: plain HTTP unless --tls internal|auto or your own cert is given.
+caddy_file() { echo "$CADDY_DIR/runix-$1.caddy"; }
+
+caddy_size() {   # nginx style "50m" -> caddy "50MB"
+  local v=${1,,}
+  case $v in *k) echo "${v%k}KB" ;; *m) echo "${v%m}MB" ;; *g) echo "${v%g}GB" ;; *) echo "${v}B" ;; esac
+}
+
+CADDY_ASSETS='*.js *.css *.mjs *.map *.woff *.woff2 *.ttf *.eot *.png *.jpg *.jpeg *.gif *.svg *.ico *.webp *.avif'
+
+caddy_handle() {   # uses the APP_* of the app currently loaded
+  local n=$1 p=$2 up
+  if [[ $APP_TYPE == static ]]; then
+    if [[ $p == / ]]; then
+      cat <<EOF
+	# $n (static)
+	handle {
+		root * $APP_WORKDIR
+		@assets path $CADDY_ASSETS
+		@pages not path $CADDY_ASSETS
+		header @assets Cache-Control "public, max-age=2592000"
+		header @pages Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+EOF
+    else
+      cat <<EOF
+	# $n (static)
+	redir ${p%/} $p
+	handle_path ${p}* {
+		root * $APP_WORKDIR
+		try_files {path} /index.html
+		file_server
+	}
+EOF
+    fi
+  else
+    [[ -n $APP_PORT ]] || die "app '$n' has no port — set one: $PROG config $n --port N"
+    up=127.0.0.1
+    if [[ -n $APP_BIND && $APP_BIND != 0.0.0.0 && $APP_BIND != :: ]] && ! is_loopback "$APP_BIND"; then up=$APP_BIND; fi
+    [[ $up == *:* ]] && up="[$up]"
+    cat <<EOF
+	# $n ($APP_TYPE)
+	handle$([[ $p == / ]] || echo " ${p}*") {
+		reverse_proxy $up:$APP_PORT {
+			flush_interval -1
+		}
+	}
+EOF
+  fi
+}
+
+caddy_render() {   # prints the site for a domain (run in a subshell: it loads app configs)
+  local domain=$1 n seen=" " blocks="" cert="" key="" tls="" body="50m" apps="" addr
+  for n in $(managed_apps); do
+    load_conf "$n"
+    [[ $APP_DOMAIN == "$domain" && ${APP_PROXY:-nginx} == caddy ]] || continue
+    local p=${APP_PATH:-/}
+    [[ $seen == *" $p "* ]] && die "two apps on $domain use the same path $p"
+    seen+="$p "; apps+=" $n"
+    if [[ -n $APP_SSL_CERT ]]; then cert=$APP_SSL_CERT key=$APP_SSL_KEY; fi
+    if [[ -n $APP_TLS ]]; then tls=$APP_TLS; fi
+    if [[ -n $APP_MAX_BODY ]]; then body=$APP_MAX_BODY; fi
+    blocks+=$(caddy_handle "$n" "$p")$'\n'
+  done
+  [[ -n $apps ]] || return 0
+  addr="http://$domain"
+  if [[ -n $cert || -n $tls ]]; then addr=$domain; fi
+  echo "# Managed by $PROG — regenerated automatically. Apps:$apps"
+  echo "$addr {"
+  if [[ -n $cert ]]; then printf '\ttls %s %s\n' "$cert" "$key"
+  elif [[ $tls == internal ]]; then printf '\ttls internal\n'; fi
+  cat <<EOF
+	log {
+		output file $CADDY_LOG_DIR/runix-$domain.access.log
+	}
+	request_body {
+		max_size $(caddy_size "$body")
+	}
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+	}
+
+$blocks}
+EOF
+}
+
+caddy_import_line() { echo "import $CADDY_DIR/*.caddy"; }
+
+caddy_ensure_import() {
+  local line; line=$(caddy_import_line)
+  if [[ -f $CADDYFILE ]] && grep -qxF "$line" "$CADDYFILE"; then return 0; fi
+  mkdir -p "$(dirname "$CADDYFILE")"
+  [[ -f $CADDYFILE ]] && cp -p "$CADDYFILE" "$CADDYFILE.runix-bak"
+  printf '\n# Added by runix: sites managed by runix\n%s\n' "$line" >>"$CADDYFILE"
+  info "added '$line' to $CADDYFILE (backup: $CADDYFILE.runix-bak)"
+}
+
+caddy_reload() {
+  if [[ $(systemctl is-active caddy 2>/dev/null) == active ]]; then systemctl reload caddy
+  else systemctl enable --now caddy >/dev/null 2>&1 || warn "could not start caddy: systemctl status caddy"; fi
+}
+
+# Write the domain's site, check the whole config with 'caddy validate', reload; restore on failure.
+caddy_apply() {
+  local domain=$1 f content out
+  [[ -n $domain ]] || return 0
+  f=$(caddy_file "$domain")
+  content=$(caddy_render "$domain") || exit 1
+  if [[ -n $content && -f $f && $(cat "$f") == "$content" ]]; then return 0; fi
+  if [[ -z $content && ! -f $f ]]; then return 0; fi
+  command -v caddy >/dev/null || die "caddy is not installed — install it (offline .deb/.rpm, or the single caddy binary + its systemd service) first"
+  mkdir -p "$CADDY_DIR" "$CADDY_LOG_DIR"
+  if id -u caddy >/dev/null 2>&1; then chown caddy: "$CADDY_LOG_DIR" 2>/dev/null || true; fi
+  caddy_ensure_import
+  [[ -f $f ]] && cp -p "$f" "$f.bak"
+  if [[ -z $content ]]; then rm -f -- "$f"; else printf '%s\n' "$content" >"$f"; fi
+  if ! out=$(caddy validate --config "$CADDYFILE" --adapter caddyfile 2>&1); then
+    if [[ -f $f.bak ]]; then mv -f "$f.bak" "$f"; else rm -f -- "$f"; fi
+    grep -iE 'error|Error' <<<"$out" | tail -n 5 >&2 || echo "$out" | tail -n 5 >&2
+    die "caddy rejected the new config for $domain — nothing changed"
+  fi
+  rm -f -- "$f.bak"
+  caddy_reload
+  if [[ -z $content ]]; then ok "caddy: removed site $domain"; else ok "caddy: $domain updated and reloaded"; fi
+}
+
+# Bring both web servers in line with the saved app configs for one domain.
+proxy_sync() { nginx_apply "$1"; caddy_apply "$1"; }
+
+# runix nginx|caddy <app> --domain ...
+cmd_proxy() {
+  local kind=$1 name=${POS[0]:-} old_domain old_proxy n line o_dom o_path o_proxy o_tls o_cert o_key other
   if [[ -z $name ]]; then   # overview
-    printf "${BO}%-20s %-30s %-10s %s${N}\n" APP DOMAIN PATH TARGET
+    printf "${BO}%-18s %-6s %-28s %-10s %s${N}\n" APP SERVER DOMAIN PATH TARGET
     for n in $(managed_apps); do
       load_conf "$n"; [[ -n $APP_DOMAIN ]] || continue
-      printf '%-20s %-30s %-10s %s\n' "$n" "$APP_DOMAIN" "${APP_PATH:-/}" \
+      printf '%-18s %-6s %-28s %-10s %s\n' "$n" "${APP_PROXY:-nginx}" "$APP_DOMAIN" "${APP_PATH:-/}" \
         "$([[ $APP_TYPE == static ]] && echo "$APP_WORKDIR" || echo "port ${APP_PORT:-?}")"
     done
     return 0
   fi
   check_name "$name"; need_root; take_lock "$name"
   load_conf "$name"
-  old_domain=$APP_DOMAIN
+  old_domain=$APP_DOMAIN old_proxy=${APP_PROXY:-nginx}
+
   if [[ $OPT_OFF == 1 ]]; then
-    [[ -n $old_domain ]] || die "'$name' is not behind nginx"
-    APP_DOMAIN='' APP_PATH='' APP_SSL_CERT='' APP_SSL_KEY=''
+    [[ -n $old_domain ]] || die "'$name' is not behind a web server"
+    [[ $old_proxy == "$kind" ]] || die "'$name' is served by $old_proxy — use: $PROG $old_proxy $name --off"
+    APP_DOMAIN='' APP_PATH='' APP_SSL_CERT='' APP_SSL_KEY='' APP_TLS='' APP_PROXY=''
     save_conf "$name"; write_unit "$name"
-    nginx_apply "$old_domain"
-    log_history "$name" nginx ok "off domain=$old_domain"
+    proxy_sync "$old_domain"
+    log_history "$name" "$kind" ok "off domain=$old_domain"
     if [[ $APP_TYPE != static ]] && is_loopback "${APP_BIND:-}"; then
       warn "$name still listens on ${APP_BIND} only — open it with: $PROG config $name --public --restart"
     fi
     return 0
   fi
-  [[ -n $OPT_DOMAIN || -n $old_domain ]] || die "usage: $PROG nginx <app> --domain example.com|server-IP [--path /api/] [--ssl-cert F --ssl-key F] [--max-body 50m]"
+
+  [[ -n $OPT_DOMAIN || -n $old_domain ]] || die "usage: $PROG $kind <app> --domain example.com|server-IP [--path /api/] [--ssl-cert F --ssl-key F]$([[ $kind == caddy ]] && echo " [--tls internal|auto|off]") [--max-body 50m]"
   [[ -z $OPT_SSL_CERT && -z $OPT_SSL_KEY || -n $OPT_SSL_CERT && -n $OPT_SSL_KEY ]] || die "--ssl-cert and --ssl-key go together"
+  if [[ -n $OPT_TLS ]]; then
+    [[ $kind == caddy ]] || die "--tls is a caddy option — with nginx use --ssl-cert/--ssl-key"
+    [[ -z $OPT_SSL_CERT ]] || die "use either --tls or --ssl-cert/--ssl-key, not both"
+    APP_TLS=${OPT_TLS/#off/} APP_SSL_CERT='' APP_SSL_KEY=''
+  fi
   if [[ -n $OPT_SSL_CERT ]]; then
     [[ -r $OPT_SSL_CERT && -r $OPT_SSL_KEY ]] || die "can't read the certificate or key file"
-    APP_SSL_CERT=$(readlink -f "$OPT_SSL_CERT") APP_SSL_KEY=$(readlink -f "$OPT_SSL_KEY")
+    APP_SSL_CERT=$(readlink -f "$OPT_SSL_CERT") APP_SSL_KEY=$(readlink -f "$OPT_SSL_KEY") APP_TLS=''
+  fi
+  [[ $kind == caddy ]] || APP_TLS=''
+  # moving to another domain: path and HTTPS settings belonged to the old one
+  if [[ -n $OPT_DOMAIN && $OPT_DOMAIN != "$old_domain" ]]; then
+    [[ -n $OPT_PATH ]] || APP_PATH=/
+    if [[ -z $OPT_TLS && -z $OPT_SSL_CERT ]]; then APP_TLS='' APP_SSL_CERT='' APP_SSL_KEY=''; fi
   fi
   [[ -n $OPT_DOMAIN ]] && APP_DOMAIN=$OPT_DOMAIN
   [[ -n $OPT_PATH ]] && APP_PATH=$OPT_PATH
   [[ -n $APP_PATH ]] || APP_PATH=/
   [[ -n $OPT_MAX_BODY ]] && APP_MAX_BODY=$OPT_MAX_BODY
+  APP_PROXY=$kind
 
-  # another app already on this domain + path?
+  # other apps on the same domain: same path not allowed, and one domain = one web server
   for n in $(managed_apps); do
     [[ $n == "$name" ]] && continue
-    if grep -qx "APP_DOMAIN=$(printf '%q' "$APP_DOMAIN")" "$(conf_of "$n")" \
-       && grep -qx "APP_PATH=$(printf '%q' "$APP_PATH")" "$(conf_of "$n")"; then
-      die "app '$n' already uses $APP_DOMAIN$APP_PATH — pick another --path"
-    fi
+    line=$( load_conf "$n"; printf '%s|%s|%s|%s|%s|%s' "$APP_DOMAIN" "${APP_PATH:-/}" "${APP_PROXY:-nginx}" "$APP_TLS" "$APP_SSL_CERT" "$APP_SSL_KEY" )
+    IFS='|' read -r o_dom o_path o_proxy o_tls o_cert o_key <<<"$line"
+    [[ $o_dom == "$APP_DOMAIN" ]] || continue
+    # joining a domain that already has HTTPS: share its settings unless new ones were given
+    if [[ -z $OPT_TLS && -z $OPT_SSL_CERT ]]; then APP_TLS=$o_tls APP_SSL_CERT=$o_cert APP_SSL_KEY=$o_key; fi
+    [[ $o_path != "$APP_PATH" ]] || die "app '$n' already uses $APP_DOMAIN$APP_PATH — pick another --path"
+    [[ $o_proxy == "$kind" ]] || die "$APP_DOMAIN is served by $o_proxy (app '$n') — a domain can only use one web server; move it with: $PROG $kind $n --domain $APP_DOMAIN"
   done
+  other=$([[ $kind == nginx ]] && echo caddy || echo nginx)
+  if [[ $(systemctl is-active "$other" 2>/dev/null) == active ]]; then
+    warn "$other is also running — both want ports 80/443. If you only use $kind: systemctl disable --now $other"
+  fi
 
   local rebind=0 conf; conf=$(conf_of "$name")
   if [[ $APP_TYPE != static ]] && ! is_loopback "${APP_BIND:-}"; then
     [[ -n $APP_PORT ]] || die "'$name' has no port — set one first: $PROG config $name --port N"
-    APP_BIND=127.0.0.1; rebind=1     # only nginx should reach the app now
+    APP_BIND=127.0.0.1; rebind=1     # only the web server should reach the app now
   fi
   cp -p "$conf" "$conf.bak"
   save_conf "$name"
-  if ! ( nginx_apply "$APP_DOMAIN" ); then
+  if ! ( proxy_sync "$APP_DOMAIN" ); then
     mv -f "$conf.bak" "$conf"
+    ( proxy_sync "$APP_DOMAIN" ) >/dev/null 2>&1 || true   # put back whatever the other server had
     die "nothing was changed for '$name'"
   fi
   rm -f -- "$conf.bak"
-  if [[ -n $old_domain && $old_domain != "$APP_DOMAIN" ]]; then nginx_apply "$old_domain"; fi
+  if [[ -n $old_domain && $old_domain != "$APP_DOMAIN" ]]; then proxy_sync "$old_domain"; fi
   write_unit "$name"
   if [[ $rebind == 1 ]]; then
-    info "$name now listens on 127.0.0.1:$APP_PORT only (reachable through nginx)"
+    info "$name now listens on 127.0.0.1:$APP_PORT only (reachable through $kind)"
     if restart_and_check "$name"; then ok "$name restarted"; else show_fail_logs "$name"; die "$name failed after restart"; fi
   fi
-  log_history "$name" nginx ok "domain=$APP_DOMAIN path=$APP_PATH${APP_SSL_CERT:+ ssl}"
-  echo "  URL: http${APP_SSL_CERT:+s}://$APP_DOMAIN${APP_PATH}"
+  log_history "$name" "$kind" ok "domain=$APP_DOMAIN path=$APP_PATH${APP_SSL_CERT:+ ssl}${APP_TLS:+ tls=$APP_TLS}"
+  echo "  URL: $(app_url)"
+  if [[ $kind == caddy && $APP_TLS == internal ]]; then
+    echo "  ${D}Browsers will warn until they trust Caddy's local CA: copy /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt to client machines.${N}"
+  fi
 }
 
 # ───────────────────────────── env vars ─────────────────────────────
@@ -955,7 +1124,7 @@ cmd_deploy() {
   CLEANUP_DIR=""
   HIST_INFO+=" release=$(basename "$rel")"
   [[ $APP_TYPE == static ]] || systemctl enable --quiet "$(unit_of "$name")"
-  if [[ $APP_TYPE == static && -n $APP_DOMAIN && ! -f $(nginx_file "$APP_DOMAIN") ]]; then nginx_apply "$APP_DOMAIN"; fi
+  if [[ $APP_TYPE == static && -n $APP_DOMAIN ]]; then proxy_sync "$APP_DOMAIN"; fi
 
   if [[ $OPT_NO_START == 1 && $APP_TYPE != static ]]; then
     ok "deployed $(basename "$rel") (not started — run: $PROG start $name)"
@@ -964,7 +1133,7 @@ cmd_deploy() {
     if restart_and_check "$name"; then
       if [[ $APP_TYPE == static ]]; then
         ok "$name is live — release $(basename "$rel")"
-        [[ -n $APP_DOMAIN ]] || echo "  serve it with: $PROG nginx $name --domain <domain or server IP>"
+        [[ -n $APP_DOMAIN ]] || echo "  serve it with: $PROG nginx $name --domain <domain or IP>   (or: $PROG caddy ...)"
       else
         ok "$name is running — release $(basename "$rel")${APP_PORT:+ on ${APP_BIND:-0.0.0.0}:$APP_PORT}"
       fi
@@ -1088,7 +1257,7 @@ cmd_config() {
   save_conf "$name"
   write_unit "$name"
   if [[ -n $APP_DOMAIN ]] && [[ ${before[APP_PORT]} != "$APP_PORT" || ${before[APP_BIND]} != "$APP_BIND" || ${before[APP_MAX_BODY]} != "$APP_MAX_BODY" ]]; then
-    nginx_apply "$APP_DOMAIN"
+    proxy_sync "$APP_DOMAIN"
   fi
   ok "config saved:$changes"
   hist_done ok
@@ -1200,7 +1369,8 @@ cmd_releases() {
 
 app_url() {
   [[ -n $APP_DOMAIN ]] || { echo "-"; return 0; }
-  echo "http${APP_SSL_CERT:+s}://$APP_DOMAIN${APP_PATH:-/}"
+  local s=""; [[ -n $APP_SSL_CERT || -n $APP_TLS ]] && s=s
+  echo "http$s://$APP_DOMAIN${APP_PATH:-/}"
 }
 
 cmd_list() {
@@ -1238,7 +1408,9 @@ cmd_status() {
     fi
     if [[ $APP_RELEASES == yes ]]; then printf '  %-10s %s\n' Release "$(basename "$(readlink -f "$APPS_ROOT/$name/current" 2>/dev/null || echo -)")"; fi
     printf '  %-10s %s\n' Folder "$APP_WORKDIR"
-    [[ -n $APP_DOMAIN ]] && printf '  %-10s %s\n' URL "$(app_url)" Nginx "$(nginx_file "$APP_DOMAIN")"
+    if [[ -n $APP_DOMAIN ]]; then
+      printf '  %-10s %s\n' URL "$(app_url)" "Web server" "${APP_PROXY:-nginx} ($([[ ${APP_PROXY:-nginx} == caddy ]] && caddy_file "$APP_DOMAIN" || nginx_file "$APP_DOMAIN"))"
+    fi
     if [[ $APP_TYPE != static ]]; then
       printf '  %-10s %s\n' Data "$APPS_ROOT/$name/data" Env "$(env_of "$name")"
       [[ -n $APP_WRITABLE ]] && printf '  %-10s %s\n' Writable "$APP_WRITABLE (stored in data/)"
@@ -1252,7 +1424,7 @@ cmd_status() {
     [[ -n $APP_HEALTH ]] && printf '  %-10s %s\n' Health "$APP_HEALTH"
     echo
     if [[ $APP_TYPE == static ]]; then
-      echo "  nginx: $(systemctl is-active nginx 2>/dev/null || true)"
+      echo "  ${APP_PROXY:-nginx}: $(systemctl is-active "${APP_PROXY:-nginx}" 2>/dev/null || true)"
       return 0
     fi
   fi
@@ -1271,9 +1443,14 @@ cmd_logs() {
   local f=""
   if [[ ${APP_TYPE:-} == static ]]; then
     # static sites: nginx access log (or error log with --errors)
-    [[ -n $APP_DOMAIN ]] || die "$name isn't served by nginx yet — no logs"
-    f="$NGINX_LOG_DIR/runix-$APP_DOMAIN.access.log"
-    [[ $OPT_ERRORS == 1 ]] && f="$NGINX_LOG_DIR/runix-$APP_DOMAIN.error.log" filter=${OPT_GREP:-}
+    [[ -n $APP_DOMAIN ]] || die "$name isn't served by a web server yet — no logs"
+    if [[ ${APP_PROXY:-nginx} == caddy ]]; then
+      f="$CADDY_LOG_DIR/runix-$APP_DOMAIN.access.log"          # JSON lines
+      [[ $OPT_ERRORS == 1 ]] && filter='"status":[45][0-9][0-9]'${OPT_GREP:+|$OPT_GREP}
+    else
+      f="$NGINX_LOG_DIR/runix-$APP_DOMAIN.access.log"
+      [[ $OPT_ERRORS == 1 ]] && f="$NGINX_LOG_DIR/runix-$APP_DOMAIN.error.log" filter=${OPT_GREP:-}
+    fi
   elif [[ $OPT_FILES == 1 ]]; then
     is_managed "$name" || die "'$name' is not managed by $PROG"
     f=$(find "$APP_WORKDIR/logs" "$APP_WORKDIR/Logs" "$APPS_ROOT/$name/data" -maxdepth 2 -type f \( -name '*.log' -o -name '*.txt' -o -name '*.json' \) \
@@ -1338,7 +1515,7 @@ cmd_remove() {
   fi
   if is_managed "$name"; then
     rm -f -- "$(conf_of "$name")"
-    if [[ -n $domain ]]; then nginx_apply "$domain"; fi
+    if [[ -n $domain ]]; then proxy_sync "$domain"; fi
     if [[ $OPT_PURGE == 1 ]]; then
       [[ $APP_RELEASES == yes || $APP_TYPE == exec ]] && rm -rf -- "${APPS_ROOT:?}/$name"
       [[ $APP_RELEASES == yes || $APP_TYPE == exec ]] || rm -rf -- "${APPS_ROOT:?}/$name/data"
@@ -1580,7 +1757,7 @@ cmd_runtime() {
 cmd_doctor() {
   local c
   echo "${BO}$PROG $VERSION${N}"
-  for c in systemctl journalctl tar useradd curl unzip python3 xz flock ss nginx; do
+  for c in systemctl journalctl tar useradd curl unzip python3 xz flock ss nginx caddy; do
     if command -v "$c" >/dev/null; then ok "$c"; else warn "$c not found"; fi
   done
   if [[ -d /run/systemd/system ]]; then ok "systemd is running"; else warn "systemd doesn't seem to be PID 1 here (container?)"; fi
@@ -1713,9 +1890,7 @@ cmd_refresh() {
     UNIT_CHANGED=0
     ( take_lock "$n"; write_unit "$n"; [[ $UNIT_CHANGED == 1 ]] ) && changed+=("$n")
   done
-  if command -v nginx >/dev/null; then
-    for d in $domains; do nginx_apply "$d"; done
-  fi
+  for d in $domains; do proxy_sync "$d"; done
   if [[ ${#changed[@]} -eq 0 ]]; then ok "all service files are up to date"; return 0; fi
   ok "updated service files: ${changed[*]}"
   if [[ $OPT_RESTART == 1 ]]; then
@@ -1766,8 +1941,9 @@ cmd_uninstall() {
   echo "  config:    $CONF_DIR (env vars, backups)"
   echo "  logs:      $LOG_DIR (history), $JOURNALD_DIR/runix.conf (journal cap)"
   echo "  nginx:     $NGINX_DIR/runix-*.conf"
+  echo "  caddy:     $CADDY_DIR/runix-*.caddy and the runix import line in $CADDYFILE"
   echo "  command:   $target"
-  echo "  ${D}Not touched: nginx itself, databases, the systemd journal, files you created outside these paths.${N}"
+  echo "  ${D}Not touched: nginx/caddy themselves, databases, the systemd journal, files you created outside these paths.${N}"
   if [[ $ASSUME_YES != 1 ]]; then
     [[ -t 0 ]] || die "confirmation needed; re-run with --yes"
     local a; read -r -p "Type 'purge' to delete all of the above: " a
@@ -1780,6 +1956,13 @@ cmd_uninstall() {
   rm -f -- "$NGINX_DIR"/runix-*.conf "$NGINX_DIR"/runix-*.conf.bak
   if command -v nginx >/dev/null && [[ $(systemctl is-active nginx 2>/dev/null) == active ]]; then
     nginx -t >/dev/null 2>&1 && systemctl reload nginx || warn "nginx config test failed after removing runix sites — check: nginx -t"
+  fi
+  rm -f -- "$CADDY_DIR"/runix-*.caddy "$CADDY_DIR"/runix-*.caddy.bak; rmdir "$CADDY_DIR" 2>/dev/null || true
+  if [[ -f $CADDYFILE ]] && grep -qxF "$(caddy_import_line)" "$CADDYFILE"; then
+    grep -vxF -e "$(caddy_import_line)" -e '# Added by runix: sites managed by runix' "$CADDYFILE" >"$CADDYFILE.tmp" && mv -f "$CADDYFILE.tmp" "$CADDYFILE"
+    if command -v caddy >/dev/null && [[ $(systemctl is-active caddy 2>/dev/null) == active ]]; then
+      caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1 && systemctl reload caddy || warn "caddy config check failed after removing runix sites — check: caddy validate --config $CADDYFILE"
+    fi
   fi
   if [[ $OPT_KEEP_RUNTIMES == 0 ]]; then
     rm -f -- "${links[@]}"
@@ -1829,7 +2012,7 @@ menu() {
   4) Stop                    9) Rollback
   5) Restart                10) Remove service
  11) Runtimes: list         12) Runtimes: install from file
- 13) Put app behind nginx   14) Deploy history
+ 13) Put app behind web server  14) Deploy history
  15) Disk usage             16) Clean up old releases
  17) Update runix from file
   0) Quit
@@ -1849,8 +2032,8 @@ EOF
       10) pick_app name && run remove "$name" ;;
       11) run runtime list ;;
       12) ask f "Runtime file (dotnet-*.tar.gz / node-v*.tar.xz)" && run runtime install "$f" ;;
-      13) pick_app name && ask f "Domain or server IP" && ask src "Path (blank = /)" \
-            && run nginx "$name" --domain "$f" ${src:+--path "$src"} ;;
+      13) pick_app name && ask port "Web server (nginx/caddy) [nginx]" && ask f "Domain or server IP" && ask src "Path (blank = /)" \
+            && run "${port:-nginx}" "$name" --domain "$f" ${src:+--path "$src"} ;;
       14) run history -n 30 ;;
       15) run disk ;;
       16) run cleanup ;;
@@ -1890,11 +2073,13 @@ ${BO}Apps${N}
   rollback <name> [release]              Go back to the previous (or given) release
   remove  <name> [--purge] [--yes]       Delete (--purge also deletes files, env, user)
 
-${BO}nginx${N}  (reverse proxy for apps, web server for static sites)
+${BO}Web server: nginx or caddy${N}  (reverse proxy for apps, web server for static sites — same options)
   nginx   <app> --domain example.com|SERVER-IP [--path /api/] [--ssl-cert F --ssl-key F] [--max-body 50m]
+  caddy   <app> --domain example.com|SERVER-IP [--path /api/] [--tls internal|auto|off | --ssl-cert F --ssl-key F] [--max-body 50m]
           Apps sharing a domain are combined (e.g. static site on /, API on /api/). The app is moved to 127.0.0.1.
-  nginx   <app> --off                    Take the app out of nginx
-  nginx                                  Show what is served where
+          caddy: plain HTTP by default (offline); --tls internal = Caddy's own CA, --tls auto = Let's Encrypt (needs internet)
+  nginx|caddy <app> --off                Take the app out of the web server
+  proxy                                  Show what is served where, and by which server
 
 ${BO}Runtimes${N}  (bring the files on a USB stick / scp — nothing is downloaded)
   runtime install <file>...  [--default]   dotnet-runtime-*, aspnetcore-runtime-*, dotnet-sdk-*.tar.gz, node-v*-linux-*.tar.xz
@@ -1944,7 +2129,9 @@ main() {
     rollback)        cmd_rollback ;;
     remove|rm|delete) cmd_remove ;;
     runtime|rt)      cmd_runtime ;;
-    nginx)           cmd_nginx ;;
+    nginx)           cmd_proxy nginx ;;
+    caddy)           cmd_proxy caddy ;;
+    proxy|sites)     cmd_proxy nginx ;;
     history|hist)    cmd_history ;;
     disk|df)         cmd_disk ;;
     cleanup|clean)   cmd_cleanup ;;
