@@ -1,13 +1,29 @@
 # runix
 
-A single bash script that deploys and manages .NET and Node.js apps as **systemd services** on a Linux server that has **no internet**.
-It needs bash, systemd, tar and coreutils. For `.zip` packages it also needs `unzip` or `python3`.
+A single bash script that deploys and manages **.NET, Node.js and static frontend** apps on a Linux server that has **no internet**.
+Apps run as systemd services, and nginx sits in front as reverse proxy and web server.
+It needs bash, systemd, tar and coreutils. Some features need more: `.zip` packages need `unzip` or `python3`, domains need nginx, and port checks need `ss`.
+
+## Contents
+- [Install](#install)
+- [1. Install runtimes](#1-install-runtimes-only-once-from-files-you-carry-over)
+- [2. Make a package](#2-make-a-package-on-your-build-machine)
+- [3. Deploy](#3-deploy)
+- [nginx, domains and static sites](#nginx-domains-and-static-sites)
+- [Security sandbox and writable folders](#security-sandbox-and-writable-folders)
+- [Resource limits](#resource-limits)
+- [Disk safety](#disk-safety)
+- [History and locking](#history-and-locking)
+- [Day-to-day commands](#day-to-day-commands)
+- [Layout](#layout)
 
 ## Install
 
 ```bash
-sudo bash runix self-install       # copies itself to /usr/local/bin/runix
-runix doctor                        # checks the server
+git clone https://github.com/monirujjaman-dev/runix.git     # or copy the 'runix' file over
+cd runix && sudo ./runix self-install                        # → /usr/local/bin/runix
+runix doctor                                                 # checks the server
+sudo runix disk --journal-max 1G                             # recommended: logs can never fill the disk
 ```
 
 Run `runix` with no arguments to open an interactive menu. Run `runix help` to see every command.
@@ -21,6 +37,7 @@ Download these on a machine that has internet, then copy them to the server:
 | ASP.NET Core web API | `aspnetcore-runtime-X.Y.Z-linux-x64.tar.gz` (includes the base runtime) | dotnet.microsoft.com → Download → "Binaries" |
 | .NET console / worker | `dotnet-runtime-X.Y.Z-linux-x64.tar.gz` | same page |
 | Node.js | `node-vX.Y.Z-linux-x64.tar.xz` | nodejs.org/dist/vX.Y.Z/ |
+| Static sites | nothing, only **nginx** (install its `.deb`/`.rpm` offline) | |
 
 Use `arm64` instead of `x64` on ARM servers.
 
@@ -33,7 +50,6 @@ runix runtime list
 runix runtime check                                          # looks for missing libicu / libssl
 ```
 
-.NET installs to `/opt/runtimes/dotnet`, and several versions can be installed side by side. Node installs to `/opt/runtimes/node/vX.Y.Z`.
 .NET needs **libicu**. If the server doesn't have it, either install the `.deb`/`.rpm` offline, or run:
 `runix env <app> set DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`
 
@@ -41,73 +57,162 @@ runix runtime check                                          # looks for missing
 
 **.NET**
 ```bash
-dotnet publish -c Release -o publish            # framework-dependent (needs runtime on server)
-# or self-contained (no runtime needed on server):
-dotnet publish -c Release -r linux-x64 --self-contained -o publish
-tar -czf myapi.tar.gz -C publish .
+dotnet publish -c Release -o publish                                       # framework-dependent
+dotnet publish -c Release -r linux-x64 --self-contained -o publish         # or: no runtime needed on server
+cd publish && zip -r ../myapi.zip . && cd ..                               # zip or tar.gz, either works
 ```
 
 **Node.js:** offline servers can't run `npm install`, so **include `node_modules`**.
-Build on the same OS and CPU type as the server, because native modules such as bcrypt and sharp are compiled for one platform.
+Build on the same OS and CPU type as the server, because native modules are compiled for one platform.
 ```bash
 npm ci && npm run build && npm prune --omit=dev
-tar -czf web.tar.gz package.json node_modules dist     # whatever your app needs
+tar -czf api.tar.gz package.json node_modules dist
+```
+
+**Static frontend** (React, Vue, Angular, Vite…): package only the build output.
+```bash
+npm run build
+tar -czf web.tar.gz -C dist .          # or zip the dist/ folder; runix detects it from index.html
 ```
 
 ## 3. Deploy
 
 ```bash
-sudo runix deploy myapi ./myapi.tar.gz --port 5000 \
+sudo runix deploy myapi ./myapi.zip --port 5000 \
      --env 'ConnectionStrings__Default=Host=localhost;Database=app;Username=app;Password=...'
-sudo runix deploy web ./web.tar.gz --port 3000 --runtime 20 --health-url http://localhost:3000/health
+sudo runix deploy web ./web.tar.gz          # static site (no port, no service)
 ```
 
 `deploy` does the following:
-- Unpacks the package into a new release: `/opt/apps/<name>/releases/<timestamp>`.
-- Works out the app type and start file. For .NET this comes from `*.runtimeconfig.json`. For Node it comes from `package.json` `main`, or else `server.js`, `index.js` or `dist/main.js`.
-- Checks that the right .NET runtime is installed before anything is switched.
-- Creates a system user named after the app, writes `/etc/systemd/system/<name>.service`, enables it, switches `current` and restarts.
-- Watches startup for 5 seconds (`--wait N`), plus `--health-url` if you give one. **If the new release fails, it rolls back automatically** and marks that release `.failed`.
-- Keeps the last 5 releases (`--keep N`).
+1. **Takes a lock** for the app, so two deploys can't run at once.
+2. **Checks the port.** It refuses if another runix app or another program already uses it. Pass `--force` to override.
+3. **Checks disk space.** It refuses if unpacking would leave less than 500 MB free.
+4. Unpacks into `/opt/apps/<name>/releases/<timestamp>` and works out the type:
+   - `*.runtimeconfig.json` → dotnet
+   - `package.json` → node
+   - `index.html` → static
+5. Checks that the right .NET runtime is installed.
+6. Writes a **sandboxed** systemd service and switches `current` to the new release.
+7. Restarts the app and watches startup for 5 seconds (`--wait N`), plus `--health-url` if you give one.
+8. **If the new release fails, it rolls back automatically** and marks that release `.failed`.
+9. **Records** who deployed what, and the result, in the history log. It keeps the last 5 releases (`--keep N`).
 
-Running the same command again with a new package updates the app, and the earlier settings are kept.
-If detection fails, use `--entry MyApi.dll` (or `--entry server.js`), or run any command with `--exec 'npm start'`.
+Running the same command again with a new package updates the app, and all earlier settings are kept.
+
+## nginx, domains and static sites
+
+Point a domain, or the server's IP address, at an app:
+
+```bash
+sudo runix nginx web   --domain app.example.com                    # static site on /
+sudo runix nginx myapi --domain app.example.com --path /api/       # API on /api/ of the same domain
+sudo runix nginx admin --domain 192.168.1.20                       # no DNS? use the server IP
+sudo runix nginx web   --domain app.example.com --ssl-cert /etc/ssl/app.crt --ssl-key /etc/ssl/app.key
+sudo runix nginx myapi --off                                       # remove from nginx
+runix nginx                                                        # what is served where
+```
+
+Here is what `runix nginx` does:
+- Apps that share a domain go into one file, `/etc/nginx/conf.d/runix-<domain>.conf`. runix tests it with `nginx -t` and reloads nginx. **If the test fails, the old config is restored** and nothing changes.
+- When an app is behind nginx, runix **moves it to listen on `127.0.0.1` only**. The port is then closed to the network, and nginx is the only way in.
+- **.NET apps** get `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true`, so they see the real client IP and `https`.
+- **Proxied apps** get WebSocket and SignalR support.
+- **Static sites** get SPA routing (unknown URLs serve `index.html`), long cache headers for assets, and no-cache for `index.html`.
+- **Uploads** are limited with `--max-body 50m` (the default).
+- **Static sites have their own logs:** `runix logs web` shows the nginx access log, and `runix logs web --errors` shows its error log.
+
+Without nginx you can still choose the listen address yourself: `--bind 127.0.0.1` (or `--local`), `--public` (0.0.0.0), or a specific IP.
+**Node apps** must listen on `process.env.HOST` and `process.env.PORT` for this to work.
+
+## Security sandbox and writable folders
+
+Every service gets systemd hardening by default:
+- `ProtectSystem=strict`: the whole OS is read-only for the app.
+- `NoNewPrivileges` and `PrivateTmp`.
+- Kernel, clock and cgroup protection.
+- `UMask=0027`.
+- It runs as its own system user.
+
+The app can **only write to `/opt/apps/<name>/data`**, which is also its `HOME` and `$APP_DATA_DIR`.
+
+If the app writes inside its own folder, list those folders with `--writable`.
+They are moved into `data/` and linked into each release, so they become writable **and survive new releases**. This matters because uploads would otherwise disappear on the next deploy.
+
+```bash
+sudo runix deploy myapi ./myapi.zip --writable logs,wwwroot/uploads
+sudo runix config myapi --writable App_Data --restart
+sudo runix config legacy --no-harden --restart          # turn the sandbox off for one app if it breaks
+```
+
+## Resource limits
+
+```bash
+sudo runix deploy myapi ./myapi.zip --memory 512M --cpu 50%     # 100% = one full CPU core
+sudo runix config myapi --memory 1G --cpu none --restart
+runix status myapi                                               # shows current memory use / limit
+```
+
+`--memory` sets `MemoryMax`. If the app goes over it, systemd kills and restarts that app, and the rest of the server keeps running.
+.NET follows the limit on its own. For Node, runix also sets `--max-old-space-size` to 75% of the limit.
+
+## Disk safety
+
+```bash
+runix disk                         # free space, journal size, size of each app's releases and data
+sudo runix disk --journal-max 1G   # cap all systemd logs (writes /etc/systemd/journald.conf.d/runix.conf)
+sudo runix cleanup --keep 2        # delete old and failed releases of all apps
+```
+
+`deploy` and `runtime install` refuse to start if the disk would drop below 500 MB free. Change the reserve with `RUNIX_MIN_FREE_MB`, or pass `--force`.
+
+## History and locking
+
+```bash
+runix history              # last 100 operations
+runix history myapi -n 20
+```
+```
+2026-12-08T10:15:02+0600 user=monir app=myapi action=deploy result=ok pkg=myapi.zip sha256=c06eb0039a1e0551 release=20261208-101500
+2026-12-08T11:02:40+0600 user=monir app=myapi action=deploy result=rolled-back pkg=myapi.zip sha256=93e45a3d0233f656 release=20261208-110238 to=20261208-101500
+```
+
+The history log is `/var/log/runix/history.log`. It records deploy, rollback, config, nginx, start/stop/restart, remove, cleanup and runtime install, along with the real user (from `sudo`) and the package checksum.
+Each app has a lock, so a second `deploy`, `rollback`, `config` or `remove` on the same app is refused while one is running.
 
 ## Day-to-day commands
 
 ```bash
-runix list                              # all apps: state, boot, port, release
+runix list                              # state, listen address, URL, release of every app
 runix status myapi
 sudo runix restart myapi                # also: start / stop / enable / disable, or "all"
 runix logs myapi -f                     # follow live logs (journald)
 runix logs myapi --since "1 hour ago"
 runix logs myapi --errors -n 50         # lines that look like errors/exceptions
 runix logs myapi --grep "order 1234"
-runix logs myapi --files                # app's own log files (logs/ folder, e.g. Serilog)
+runix logs myapi --files                # the app's own log files
 sudo runix env myapi set Jwt__Key=xyz --restart
 runix env myapi                         # secrets are masked; --show reveals them
 sudo runix config myapi --port 5001 --restart
 runix releases myapi
 sudo runix rollback myapi               # previous good release (or: rollback myapi 20261207-101500)
 sudo runix remove myapi                 # remove service, keep files
-sudo runix remove myapi --purge --yes   # remove everything (files, env vars, user)
-sudo runix create legacy --dir /srv/legacy-app            # service for an app already on disk
-sudo runix create sync --exec "/usr/bin/python3 sync.py" --dir /srv/sync
+sudo runix remove myapi --purge --yes   # remove everything (files, env vars, user, nginx entry)
+sudo runix create legacy --dir /srv/legacy-app                  # service for an app already on disk
+sudo runix create docs --dir /srv/docs-html                     # static folder already on disk
 ```
-
-The `start`, `stop`, `restart`, `status` and `logs` commands also work on services that runix didn't create, such as `nginx`.
 
 ## Layout
 
 ```
-/opt/apps/<name>/releases/<timestamp>/   unpacked releases
-/opt/apps/<name>/current  -> releases/…  what the service runs
+/opt/apps/<name>/releases/<timestamp>/   unpacked releases (<timestamp>.failed = failed to start)
+/opt/apps/<name>/current  -> releases/…  what runs / is served
 /opt/apps/<name>/shared/                 files copied into EVERY new release (appsettings.Production.json, .env …)
-/opt/apps/<name>/data/                   persistent writable dir; also HOME and $APP_DATA_DIR
-/etc/runix/apps/<name>.conf          app settings
-/etc/runix/apps/<name>.env           environment variables (chmod 600)
+/opt/apps/<name>/data/                   the only writable place; HOME; --writable folders live here
+/etc/runix/apps/<name>.conf              app settings
+/etc/runix/apps/<name>.env               environment variables (chmod 600)
+/etc/nginx/conf.d/runix-<domain>.conf    generated nginx sites
+/var/log/runix/history.log               operation history
 /opt/runtimes/{dotnet,node}/             runtimes
 ```
 
-Ports 5000 and 3000 set `ASPNETCORE_URLS` (dotnet) or `PORT` (node). Anything in the `.env` file overrides those defaults.
-Default paths can be changed with `RUNIX_APPS_ROOT`, `RUNIX_RUNTIME_ROOT`, `RUNIX_KEEP_RELEASES` and similar variables.
+Paths can be changed with these environment variables: `RUNIX_APPS_ROOT`, `RUNIX_RUNTIME_ROOT`, `RUNIX_NGINX_DIR`, `RUNIX_LOG_DIR`, `RUNIX_KEEP_RELEASES` and `RUNIX_MIN_FREE_MB`.
