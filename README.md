@@ -1,8 +1,8 @@
 # runix
 
 A single bash script that deploys and manages **.NET, Node.js and static frontend** apps on a Linux server that has **no internet**.
-Apps run as systemd services, and nginx sits in front as reverse proxy and web server.
-It needs bash, systemd, tar and coreutils. Some features need more: `.zip` packages need `unzip` or `python3`, domains need nginx, and port checks need `ss`.
+Apps run as systemd services, and **nginx or Caddy** sits in front as reverse proxy and web server.
+It needs bash, systemd, tar and coreutils. Some features need more: `.zip` packages need `unzip` or `python3`, domains need nginx or Caddy, and port checks need `ss`.
 
 ## Contents
 - [Install](#install)
@@ -10,6 +10,7 @@ It needs bash, systemd, tar and coreutils. Some features need more: `.zip` packa
 - [2. Make a package](#2-make-a-package-on-your-build-machine)
 - [3. Deploy](#3-deploy)
 - [nginx, domains and static sites](#nginx-domains-and-static-sites)
+- [Caddy instead of nginx](#caddy-instead-of-nginx)
 - [Security sandbox and writable folders](#security-sandbox-and-writable-folders)
 - [Resource limits](#resource-limits)
 - [Disk safety](#disk-safety)
@@ -38,7 +39,7 @@ Download these on a machine that has internet, then copy them to the server:
 | ASP.NET Core web API | `aspnetcore-runtime-X.Y.Z-linux-x64.tar.gz` (includes the base runtime) | dotnet.microsoft.com → Download → "Binaries" |
 | .NET console / worker | `dotnet-runtime-X.Y.Z-linux-x64.tar.gz` | same page |
 | Node.js | `node-vX.Y.Z-linux-x64.tar.xz` | nodejs.org/dist/vX.Y.Z/ |
-| Static sites | nothing, only **nginx** (install its `.deb`/`.rpm` offline) | |
+| Static sites / domains | nothing, only **nginx** or **Caddy** (install its `.deb`/`.rpm` offline) | |
 
 Use `arm64` instead of `x64` on ARM servers.
 
@@ -124,6 +125,34 @@ Here is what `runix nginx` does:
 
 Without nginx you can still choose the listen address yourself: `--bind 127.0.0.1` (or `--local`), `--public` (0.0.0.0), or a specific IP.
 **Node apps** must listen on `process.env.HOST` and `process.env.PORT` for this to work.
+
+## Caddy instead of nginx
+
+`runix caddy` takes the same options as `runix nginx`. Use whichever web server you prefer.
+
+```bash
+sudo runix caddy web   --domain app.example.com                     # plain HTTP (the offline default)
+sudo runix caddy myapi --domain app.example.com --path /api/
+sudo runix caddy web   --domain app.example.com --tls internal      # HTTPS from Caddy's own CA, works offline
+sudo runix caddy web   --domain app.example.com --ssl-cert /etc/ssl/app.crt --ssl-key /etc/ssl/app.key
+sudo runix caddy web   --domain app.example.com --tls auto          # Let's Encrypt — only if the server is online
+sudo runix caddy myapi --off
+runix proxy                                                         # every site, and which server serves it
+```
+
+How it works with Caddy:
+- Each domain gets its own file, `/etc/caddy/runix/runix-<domain>.caddy`. runix adds a single `import /etc/caddy/runix/*.caddy` line to your `/etc/caddy/Caddyfile` and keeps a backup. The rest of your Caddyfile is left alone.
+- Every change is checked with `caddy validate` before Caddy reloads. **If the check fails, the old config is restored** and nothing changes.
+- **HTTPS:** Caddy normally fetches certificates from Let's Encrypt, which fails on an offline server. So runix uses plain HTTP unless you choose another option:
+  - `--tls internal`: Caddy's own certificate authority. Browsers warn until you install Caddy's root certificate (`/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`) on client machines.
+  - `--ssl-cert` / `--ssl-key`: your own certificate files.
+  - `--tls auto`: Let's Encrypt, only on servers that are online.
+- An app added to a domain that already has HTTPS uses the same HTTPS settings.
+- As with nginx, the app is moved to listen on `127.0.0.1` only. It gets forwarded headers and WebSockets automatically. Static sites get SPA routing and cache headers.
+- `runix logs <static-site>` shows Caddy's JSON access log for the site. `--errors` shows only 4xx/5xx requests.
+- **One domain uses one web server.** You can't put `/api/` on Caddy and `/` on nginx for the same domain.
+- To move an app from one server to the other, run the other command, e.g. `runix caddy myapi --domain ...`. runix removes it from the old server.
+- If both nginx and Caddy are running, runix warns you, because both want ports 80 and 443.
 
 ## Security sandbox and writable folders
 
@@ -232,12 +261,12 @@ sudo runix uninstall --purge --keep-runtimes
 
 `--purge` first lists exactly what will be deleted:
 - every app's service, files and system user
-- runix nginx sites
+- runix nginx and Caddy sites, plus the `import` line in the Caddyfile
 - runtimes (unless `--keep-runtimes`)
 - `/etc/runix` and the history log
 - the journal cap
 
-It never touches nginx itself, your databases, or files outside these paths.
+It never touches nginx or Caddy themselves, your databases, or files outside these paths.
 
 ## Layout
 
@@ -249,9 +278,10 @@ It never touches nginx itself, your databases, or files outside these paths.
 /etc/runix/apps/<name>.conf              app settings
 /etc/runix/apps/<name>.env               environment variables (chmod 600)
 /etc/nginx/conf.d/runix-<domain>.conf    generated nginx sites
+/etc/caddy/runix/runix-<domain>.caddy    generated Caddy sites (imported from /etc/caddy/Caddyfile)
 /var/log/runix/history.log               operation history
 /etc/runix/backup/                       previous runix versions (for update --rollback)
 /opt/runtimes/{dotnet,node}/             runtimes
 ```
 
-Paths can be changed with these environment variables: `RUNIX_APPS_ROOT`, `RUNIX_RUNTIME_ROOT`, `RUNIX_NGINX_DIR`, `RUNIX_LOG_DIR`, `RUNIX_KEEP_RELEASES` and `RUNIX_MIN_FREE_MB`.
+Paths can be changed with these environment variables: `RUNIX_APPS_ROOT`, `RUNIX_RUNTIME_ROOT`, `RUNIX_NGINX_DIR`, `RUNIX_CADDYFILE`, `RUNIX_CADDY_DIR`, `RUNIX_LOG_DIR`, `RUNIX_KEEP_RELEASES` and `RUNIX_MIN_FREE_MB`.
