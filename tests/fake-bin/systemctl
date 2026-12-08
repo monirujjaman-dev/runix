@@ -11,7 +11,13 @@ act=${args[0]:-}; unit=${args[${#args[@]}-1]:-}
 if [[ $unit == nginx* || $unit == caddy* || $unit == systemd-journald* ]]; then
   [[ $act == is-active ]] && echo active; [[ $act == reload ]] && echo "reload $unit" >>"$S/webserver.log"; exit 0
 fi
-alive() { [[ -f $S/$1.pid ]] && kill -0 "$(cat "$S/$1.pid")" 2>/dev/null; }
+# running = process exists and is not a zombie (container PID 1 may not reap exited children)
+alive() {
+  local pid st
+  [[ -f $S/$1.pid ]] || return 1
+  pid=$(cat "$S/$1.pid"); st=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)
+  [[ -n $st && $st != Z ]]
+}
 stop() {
   if alive "$1"; then local p; p=$(cat "$S/$1.pid"); pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; fi
   rm -f "$S/$1.pid"
