@@ -27,7 +27,7 @@ runix works on any Linux that uses **systemd** and has **bash 4.2+**. The distro
 | Family | Tested versions | Install deps |
 |---|---|---|
 | Ubuntu | 22.04, 24.04 | `apt install unzip xz-utils` |
-| Debian | 11, 12, 13 | `apt install unzip xz-utils` |
+| Debian | 12, 13 | `apt install unzip xz-utils` |
 | Oracle Linux | 8, 9, 10 | `dnf install unzip` |
 | Rocky / AlmaLinux | 8, 9 (Alma 10) | `dnf install unzip` |
 | CentOS Stream | 9 | `dnf install unzip` |
@@ -40,7 +40,7 @@ runix works on any Linux that uses **systemd** and has **bash 4.2+**. The distro
 
 **Not supported:**
 - Alpine Linux, because it uses OpenRC instead of systemd.
-- Amazon Linux 2 and CentOS 7. Both are past end of life. Their old glibc can't run Node.js 18+ either.
+- Amazon Linux 2, CentOS 7 and Debian 11. All three are past end of life. Amazon Linux 2 and CentOS 7 also have a glibc too old for Node.js 18+.
 
 On systemd versions older than 232, runix still works, but services get a lighter sandbox (`ProtectSystem=full`).
 
